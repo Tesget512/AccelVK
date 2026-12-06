@@ -390,16 +390,21 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
 {
    struct radv_ioaccel_winsys *ws = ctx->ws;
 
-   /* Snapshot all live BOs under bo_list_mtx so every referenced resource is in ResourceGroups */
+   /* Snapshot all live BOs under bo_list_mtx and CFRetain their IOAccelResource refs
+    * until cq_submit returns so concurrent buffer_destroy on another thread cannot
+    * invalidate a resource_id mid-submission.
+    */
    pthread_mutex_lock(&ws->bo_list_mtx);
    uint32_t rsrc_count = ws->bo_count;
    uint32_t *rsrc_ids = NULL;
    uint64_t *rsrc_sizes = NULL;
    uint16_t *rsrc_flags = NULL;
+   CFTypeRef *rsrc_refs = NULL;
    if (rsrc_count > 0) {
       rsrc_ids = malloc(rsrc_count * sizeof(uint32_t));
       rsrc_sizes = malloc(rsrc_count * sizeof(uint64_t));
       rsrc_flags = malloc(rsrc_count * sizeof(uint16_t));
+      rsrc_refs = malloc(rsrc_count * sizeof(CFTypeRef));
       uint32_t idx = 0;
       list_for_each_entry(struct radv_ioaccel_bo, bo, &ws->bo_list, global_link) {
          bool is_ib = false;
@@ -412,6 +417,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
          rsrc_ids[idx] = bo->rsrc_id;
          rsrc_sizes[idx] = bo->alloc_size;
          rsrc_flags[idx] = is_ib ? 0x0u : 0x09u;
+         rsrc_refs[idx] = bo->ref ? CFRetain(bo->ref) : NULL;
          idx++;
       }
       rsrc_count = idx;
@@ -422,6 +428,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       free(rsrc_ids);
       free(rsrc_sizes);
       free(rsrc_flags);
+      free(rsrc_refs);
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
@@ -456,6 +463,11 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       free(rsrc_ids);
       free(rsrc_sizes);
       free(rsrc_flags);
+      for (uint32_t i = 0; i < rsrc_count; i++) {
+         if (rsrc_refs[i])
+            CFRelease(rsrc_refs[i]);
+      }
+      free(rsrc_refs);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -643,6 +655,11 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
 
    atomic_thread_fence(memory_order_seq_cst);
    IOReturn kr = ws->api.cq_submit(ctx->cq[ip], &sub);
+   for (uint32_t i = 0; i < rsrc_count; i++) {
+      if (rsrc_refs[i])
+         CFRelease(rsrc_refs[i]);
+   }
+   free(rsrc_refs);
    if (kr != kIOReturnSuccess) {
       fprintf(stderr, "radv-ioaccel: IOAccelCommandQueueSubmitCommandBuffers failed: 0x%x\n", kr);
       Block_release(blk_sched);
@@ -701,7 +718,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
          if (st) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 2;
+            ts.tv_sec += 5;
             pthread_mutex_lock(&st->mtx);
             while (!st->signaled) {
                if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)

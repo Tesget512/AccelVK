@@ -185,12 +185,7 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
             pthread_mutex_unlock(&st->mtx);
             return VK_TIMEOUT;
          }
-         /* Watchdog guard: if infinite wait exceeded 2 seconds, return VK_TIMEOUT to prevent hang */
-         if (abs_timeout_ns == UINT64_MAX) {
-            fprintf(stderr, "radv-ioaccel: sync wait exceeded 2s safety watchdog!\n");
-            pthread_mutex_unlock(&st->mtx);
-            return VK_TIMEOUT;
-         }
+         /* For infinite waits (e.g. vkd3d-proton timeline fence workers), continue waiting. */
       }
    }
 

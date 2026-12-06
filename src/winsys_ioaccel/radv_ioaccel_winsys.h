@@ -40,7 +40,7 @@ VkResult radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeo
 #define RADV_IOACCEL_CHANNEL_SDMA0          3u
 #define RADV_IOACCEL_KCMD_SIGNAL_EVENT      6u
 #define RADV_IOACCEL_KCMD_WAIT_EVENT        7u
-#define RADV_IOACCEL_WAIT_TIMEOUT_NS        (2ULL * 1000000000ULL)
+#define RADV_IOACCEL_WAIT_TIMEOUT_NS        (5ULL * 1000000000ULL)
 
 typedef struct __attribute__((packed)) {
    uint32_t type;             /* +0x00: 0x00 = Shared SysMem, 0x40 = Private VRAM */
@@ -177,6 +177,12 @@ typedef struct {
    pfn_IOAccelCommandQueueSubmitCommandBuffers cq_submit;
 } radv_ioaccel_api_t;
 
+enum radv_ioaccel_vma_heap_id {
+   RADV_IOACCEL_VMA_NONE = 0,
+   RADV_IOACCEL_VMA_32BIT = 1,
+   RADV_IOACCEL_VMA_64BIT = 2,
+};
+
 struct radv_ioaccel_bo {
    struct radeon_winsys_bo base;
    CFTypeRef ref;
@@ -184,7 +190,7 @@ struct radv_ioaccel_bo {
    uint32_t rsrc_id;
    uint64_t alloc_size;
    bool is_vram;
-   bool uses_vma_heap;
+   uint8_t vma_heap_id;
    uint64_t vma_addr;
    uint64_t vma_size;
    struct list_head global_link;
@@ -202,8 +208,12 @@ struct radv_ioaccel_winsys {
    struct list_head bo_list;
    uint32_t bo_count;
 
+   atomic_uint_fast64_t allocated_vram;
+   atomic_uint_fast64_t allocated_gtt;
+
    pthread_mutex_t va_mtx;
-   struct util_vma_heap aligned_va_heap;
+   struct util_vma_heap va_heap_32bit;
+   struct util_vma_heap va_heap_64bit;
 
    pthread_mutex_t global_inflight_mtx;
    pthread_cond_t global_inflight_cond;

@@ -15,10 +15,14 @@
 #import <QuartzCore/CATransaction.h>
 #import <dispatch/dispatch.h>
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "radv_device.h"
 #include "radv_entrypoints.h"
@@ -34,8 +38,8 @@
 #include "vk_util.h"
 #include "vulkan/vk_icd.h"
 
-#define RADV_MACOS_WSI_MAX_IMAGES 4u
-#define RADV_MACOS_WSI_FENCE_TIMEOUT_NS (2ULL * 1000000000ULL)
+#define RADV_MACOS_WSI_MAX_IMAGES 8u
+#define RADV_MACOS_WSI_FENCE_TIMEOUT_NS (5ULL * 1000000000ULL)
 
 struct radv_macos_surface {
    /* Must be first member for Khronos Vulkan Loader ICD compatibility */
@@ -59,14 +63,44 @@ struct radv_macos_swapchain {
    struct vk_object_base base;
    struct radv_device *device;
    struct radv_macos_surface *surface;
+   CALayer *layer;
+   pthread_mutex_t lock;
    VkFormat format;
    VkExtent2D extent;
    uint32_t stride;
    uint32_t image_count;
    uint32_t next_acquire_idx;
    bool needs_rb_swap;
+   bool is_a2b10g10r10;
    struct radv_macos_swapchain_image images[RADV_MACOS_WSI_MAX_IMAGES];
+
+   /* Optional zero-overhead telemetry / lossless frame dump (env-gated) */
+   uint32_t sc_id;
+   bool stats_enabled;
+   uint64_t present_count;
+   uint64_t first_present_ns;
+   uint64_t last_present_ns;
+   uint64_t last_report_ns;
+   uint64_t report_frames;
+   double min_dt_ms;
+   double max_dt_ms;
+   const char *dump_dir;
+   const char *dump_trigger;
+   uint64_t dump_start;
+   uint64_t dump_count;
+   uint64_t dump_stride;
+   uint64_t dumped_frames;
 };
+
+static atomic_uint g_next_sc_id = 1;
+
+static uint64_t
+wsi_monotonic_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(radv_macos_swapchain, base, VkSwapchainKHR,
                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
@@ -235,10 +269,11 @@ radv_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice,
 }
 
 static const VkSurfaceFormatKHR kMacOSSurfaceFormats[] = {
-   { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-   { VK_FORMAT_B8G8R8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-   { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-   { VK_FORMAT_R8G8B8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   { VK_FORMAT_B8G8R8A8_UNORM,           VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   { VK_FORMAT_B8G8R8A8_SRGB,            VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   { VK_FORMAT_R8G8B8A8_UNORM,           VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   { VK_FORMAT_R8G8B8A8_SRGB,            VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+   { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
 };
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -362,6 +397,9 @@ radv_CreateSwapchainKHR(VkDevice _device,
    if (!surf || !surf->layer)
       return VK_ERROR_SURFACE_LOST_KHR;
 
+   if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE && device->ws)
+      device->ws->bo_wait_for_idle(device->ws, NULL);
+
    struct radv_macos_swapchain *sc =
       vk_object_zalloc(&device->vk, pAllocator, sizeof(*sc), VK_OBJECT_TYPE_SWAPCHAIN_KHR);
    if (!sc)
@@ -369,6 +407,9 @@ radv_CreateSwapchainKHR(VkDevice _device,
 
    sc->device = device;
    sc->surface = surf;
+   sc->layer = surf->layer;
+   CFRetain((CFTypeRef)sc->layer);
+   pthread_mutex_init(&sc->lock, NULL);
    sc->format = pCreateInfo->imageFormat;
    sc->extent = pCreateInfo->imageExtent;
    if (sc->extent.width == 0 || sc->extent.height == 0)
@@ -383,6 +424,36 @@ radv_CreateSwapchainKHR(VkDevice _device,
    sc->image_count = CLAMP(pCreateInfo->minImageCount, 2u, RADV_MACOS_WSI_MAX_IMAGES);
    sc->next_acquire_idx = 0;
    sc->needs_rb_swap = (sc->format == VK_FORMAT_R8G8B8A8_UNORM || sc->format == VK_FORMAT_R8G8B8A8_SRGB);
+   sc->is_a2b10g10r10 = (sc->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+
+   sc->sc_id = atomic_fetch_add(&g_next_sc_id, 1u);
+   const char *stats_env = getenv("ACCELVK_WSI_STATS");
+   sc->stats_enabled = (stats_env && stats_env[0] == '1');
+   sc->min_dt_ms = 1e9;
+   sc->max_dt_ms = 0.0;
+   sc->dump_dir = getenv("ACCELVK_WSI_DUMP_DIR");
+   if (sc->dump_dir && sc->dump_dir[0] != '\0') {
+      sc->dump_trigger = getenv("ACCELVK_WSI_DUMP_TRIGGER");
+      if (sc->dump_trigger && sc->dump_trigger[0] == '\0')
+         sc->dump_trigger = NULL;
+      const char *ds = getenv("ACCELVK_WSI_DUMP_START");
+      const char *dc = getenv("ACCELVK_WSI_DUMP_COUNT");
+      const char *dt = getenv("ACCELVK_WSI_DUMP_STRIDE");
+      sc->dump_start = ds ? strtoull(ds, NULL, 10) : 1u;
+      sc->dump_count = dc ? strtoull(dc, NULL, 10) : 0u;
+      sc->dump_stride = dt ? MAX2(1ULL, strtoull(dt, NULL, 10)) : 1u;
+   } else {
+      sc->dump_dir = NULL;
+      sc->dump_trigger = NULL;
+   }
+   if (sc->stats_enabled) {
+      fprintf(stderr, "radv-wsi-macos: created swapchain#%u %ux%u fmt=%d images=%u old=%p\n",
+              sc->sc_id, sc->extent.width, sc->extent.height, (int)sc->format, sc->image_count,
+              (void *)(uintptr_t)pCreateInfo->oldSwapchain);
+   }
+
+   const VkImageFormatListCreateInfo *fmt_list =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
 
    uint32_t gfx_qf = 0;
    for (uint32_t i = 0; i < pdev->num_queues; i++) {
@@ -399,6 +470,7 @@ radv_CreateSwapchainKHR(VkDevice _device,
       /* 1. RADV OPTIMAL-tiled Swapchain VkImage (DEVICE_LOCAL VRAM) */
       VkImageCreateInfo ici = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = fmt_list,
          .flags = (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
                      ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
                      : 0,
@@ -568,6 +640,9 @@ radv_CreateSwapchainKHR(VkDevice _device,
 fail:
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
+   pthread_mutex_destroy(&sc->lock);
+   if (sc->layer)
+      CFRelease((CFTypeRef)sc->layer);
    vk_object_free(&device->vk, pAllocator, sc);
    return result;
 }
@@ -584,8 +659,19 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
    if (device->ws)
       device->ws->bo_wait_for_idle(device->ws, NULL);
 
+   if (sc->stats_enabled && sc->present_count > 1 && sc->last_present_ns > sc->first_present_ns) {
+      double total_s = (double)(sc->last_present_ns - sc->first_present_ns) / 1e9;
+      double avg_fps = (double)(sc->present_count - 1) / total_s;
+      fprintf(stderr, "radv-wsi-macos: destroy swapchain %ux%u frames=%llu avg_fps=%.2f min_dt=%.2fms max_dt=%.2fms\n",
+              sc->extent.width, sc->extent.height, (unsigned long long)sc->present_count,
+              avg_fps, sc->min_dt_ms, sc->max_dt_ms);
+   }
+
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
+   pthread_mutex_destroy(&sc->lock);
+   if (sc->layer)
+      CFRelease((CFTypeRef)sc->layer);
    vk_object_free(&device->vk, pAllocator, sc);
 }
 
@@ -611,8 +697,10 @@ radv_AcquireNextImage2KHR(VkDevice _device, const VkAcquireNextImageInfoKHR *pAc
    VK_FROM_HANDLE(radv_device, device, _device);
    VK_FROM_HANDLE(radv_macos_swapchain, sc, pAcquireInfo->swapchain);
 
+   pthread_mutex_lock(&sc->lock);
    uint32_t idx = sc->next_acquire_idx;
    sc->next_acquire_idx = (idx + 1u) % sc->image_count;
+   pthread_mutex_unlock(&sc->lock);
    *pImageIndex = idx;
 
    if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
@@ -711,7 +799,19 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(img->iosurface);
       const uint8_t *src = (const uint8_t *)img->readback_ptr;
       size_t total_bytes = (size_t)sc->stride * sc->extent.height;
-      if (!sc->needs_rb_swap) {
+      if (sc->is_a2b10g10r10) {
+         for (uint32_t y = 0; y < sc->extent.height; y++) {
+            const uint32_t *srow = (const uint32_t *)(src + (size_t)y * sc->stride);
+            uint8_t *drow = dst + (size_t)y * sc->stride;
+            for (uint32_t x = 0; x < sc->extent.width; x++) {
+               uint32_t p = srow[x];
+               drow[x * 4 + 0] = (uint8_t)((p >> 22) & 0xFFu); /* B */
+               drow[x * 4 + 1] = (uint8_t)((p >> 12) & 0xFFu); /* G */
+               drow[x * 4 + 2] = (uint8_t)((p >>  2) & 0xFFu); /* R */
+               drow[x * 4 + 3] = 0xFFu;
+            }
+         }
+      } else if (!sc->needs_rb_swap) {
          memcpy(dst, src, total_bytes);
       } else {
          for (uint32_t y = 0; y < sc->extent.height; y++) {
@@ -725,11 +825,63 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             }
          }
       }
+
+      /* Optional lossless native-res swapchain frame capture (env-gated, zero cost when unset) */
+      uint64_t frame_num = 0;
+      pthread_mutex_lock(&sc->lock);
+      sc->present_count++;
+      frame_num = sc->present_count;
+      uint64_t now_ns = wsi_monotonic_ns();
+      if (sc->stats_enabled) {
+         if (sc->present_count == 1) {
+            sc->first_present_ns = now_ns;
+            sc->last_report_ns = now_ns;
+         } else {
+            double dt_ms = (double)(now_ns - sc->last_present_ns) / 1e6;
+            if (dt_ms < sc->min_dt_ms)
+               sc->min_dt_ms = dt_ms;
+            if (dt_ms > sc->max_dt_ms)
+               sc->max_dt_ms = dt_ms;
+            sc->report_frames++;
+            double win_s = (double)(now_ns - sc->last_report_ns) / 1e9;
+            if (win_s >= 1.0) {
+               fprintf(stderr, "radv-wsi-macos: frame=%llu fps=%.2f dt_last=%.2fms (%ux%u)\n",
+                       (unsigned long long)sc->present_count, (double)sc->report_frames / win_s,
+                       dt_ms, sc->extent.width, sc->extent.height);
+               sc->last_report_ns = now_ns;
+               sc->report_frames = 0;
+            }
+         }
+         sc->last_present_ns = now_ns;
+      }
+      bool do_dump = false;
+      uint64_t dump_idx = 0;
+      if (sc->dump_dir && sc->dump_count > 0 && sc->dumped_frames < sc->dump_count) {
+         bool active = sc->dump_trigger ? (access(sc->dump_trigger, F_OK) == 0)
+                                        : (frame_num >= sc->dump_start);
+         if (active && ((frame_num % sc->dump_stride) == 0)) {
+            do_dump = true;
+            dump_idx = sc->dumped_frames++;
+         }
+      }
+      pthread_mutex_unlock(&sc->lock);
+
+      if (do_dump) {
+         char path[512];
+         snprintf(path, sizeof(path), "%s/sc%u_f%05llu_%ux%u_s%u.bgra",
+                  sc->dump_dir, sc->sc_id, (unsigned long long)dump_idx,
+                  sc->extent.width, sc->extent.height, sc->stride);
+         FILE *fp = fopen(path, "wb");
+         if (fp) {
+            fwrite(dst, 1, total_bytes, fp);
+            fclose(fp);
+         }
+      }
       IOSurfaceUnlock(img->iosurface, 0, NULL);
 
       /* 3. Hand IOSurface to QuartzCore CALayer for WindowServer compositing (zero Metal) */
       @autoreleasepool {
-         CALayer *layer = sc->surface->layer;
+         CALayer *layer = sc->layer;
          IOSurfaceRef surf = img->iosurface;
          CFRetain(surf);
          CFRetain((CFTypeRef)layer);

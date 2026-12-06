@@ -409,6 +409,15 @@ radv_ioaccel_mtlevent_destroy(struct radv_ioaccel_winsys *ws, const radv_ioaccel
 
 /* Buffer management */
 
+static void
+vma_heap_free_locked(struct radv_ioaccel_winsys *ws, uint8_t heap_id, uint64_t addr, uint64_t size)
+{
+   if (heap_id == RADV_IOACCEL_VMA_32BIT)
+      util_vma_heap_free(&ws->va_heap_32bit, addr, size);
+   else if (heap_id == RADV_IOACCEL_VMA_64BIT)
+      util_vma_heap_free(&ws->va_heap_64bit, addr, size);
+}
+
 static VkResult
 radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned alignment,
                            enum radeon_bo_domain domain, enum radeon_bo_flag flags, unsigned priority,
@@ -427,17 +436,29 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
     */
    bool is_vram = (domain == RADEON_DOMAIN_VRAM) && (flags & RADEON_FLAG_NO_CPU_ACCESS) &&
                   !(flags & RADEON_FLAG_CPU_ACCESS);
+   bool is_32bit = (flags & RADEON_FLAG_32BIT) != 0;
 
    uint64_t va_hint = address;
-   bool uses_vma_heap = false;
+   uint8_t vma_heap_id = RADV_IOACCEL_VMA_NONE;
    uint64_t vma_size = 0;
-   if (va_hint == 0 && alignment > 4096u) {
-      vma_size = align64(alloc_size, MAX2((uint64_t)alignment, 65536ULL));
-      pthread_mutex_lock(&ws->va_mtx);
-      va_hint = util_vma_heap_alloc(&ws->aligned_va_heap, vma_size, alignment);
-      pthread_mutex_unlock(&ws->va_mtx);
-      if (va_hint != 0)
-         uses_vma_heap = true;
+   if (va_hint == 0) {
+      if (is_32bit) {
+         uint64_t vma_align = MAX2((uint64_t)alignment, 4096ULL);
+         vma_size = align64(alloc_size, vma_align);
+         pthread_mutex_lock(&ws->va_mtx);
+         va_hint = util_vma_heap_alloc(&ws->va_heap_32bit, vma_size, vma_align);
+         pthread_mutex_unlock(&ws->va_mtx);
+         if (va_hint != 0)
+            vma_heap_id = RADV_IOACCEL_VMA_32BIT;
+      } else if (alignment > 4096u || alloc_size >= 1048576ULL) {
+         uint64_t vma_align = MAX2((uint64_t)alignment, 65536ULL);
+         vma_size = align64(alloc_size, vma_align);
+         pthread_mutex_lock(&ws->va_mtx);
+         va_hint = util_vma_heap_alloc(&ws->va_heap_64bit, vma_size, vma_align);
+         pthread_mutex_unlock(&ws->va_mtx);
+         if (va_hint != 0)
+            vma_heap_id = RADV_IOACCEL_VMA_64BIT;
+      }
    }
 
    radv_ioaccel_new_rsrc_args_t a;
@@ -472,25 +493,25 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
 
    CFTypeRef ref = ws->api.res_create(ws->shared, &a, sizeof(a));
    if (!ref && va_hint != 0 && address == 0) {
-      /* Fallback without explicit VA hint if hint collided */
-      if (uses_vma_heap) {
+      /* Fallback without explicit VA hint if hint collided or was rejected */
+      if (vma_heap_id != RADV_IOACCEL_VMA_NONE) {
          pthread_mutex_lock(&ws->va_mtx);
-         util_vma_heap_free(&ws->aligned_va_heap, va_hint, vma_size);
+         vma_heap_free_locked(ws, vma_heap_id, va_hint, vma_size);
          pthread_mutex_unlock(&ws->va_mtx);
-         uses_vma_heap = false;
+         vma_heap_id = RADV_IOACCEL_VMA_NONE;
       }
       a.gpu_va_hint = 0;
       a.gpu_va_len = 0;
       ref = ws->api.res_create(ws->shared, &a, sizeof(a));
    }
    if (!ref) {
-      if (uses_vma_heap) {
+      if (vma_heap_id != RADV_IOACCEL_VMA_NONE) {
          pthread_mutex_lock(&ws->va_mtx);
-         util_vma_heap_free(&ws->aligned_va_heap, va_hint, vma_size);
+         vma_heap_free_locked(ws, vma_heap_id, va_hint, vma_size);
          pthread_mutex_unlock(&ws->va_mtx);
       }
-      fprintf(stderr, "radv-ioaccel: IOAccelResourceCreate failed (size=%llu is_vram=%d hint=0x%llx)\n",
-              (unsigned long long)alloc_size, is_vram, (unsigned long long)va_hint);
+      fprintf(stderr, "radv-ioaccel: IOAccelResourceCreate failed (size=%llu is_vram=%d is_32bit=%d hint=0x%llx)\n",
+              (unsigned long long)alloc_size, is_vram, is_32bit, (unsigned long long)va_hint);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
@@ -502,9 +523,9 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
    if (!gpu_va || !rsrc_id || (!is_vram && !cpu_ptr)) {
       fprintf(stderr, "radv-ioaccel: invalid resource attrs va=0x%llx id=%u cpu=%p\n",
               (unsigned long long)gpu_va, rsrc_id, cpu_ptr);
-      if (uses_vma_heap) {
+      if (vma_heap_id != RADV_IOACCEL_VMA_NONE) {
          pthread_mutex_lock(&ws->va_mtx);
-         util_vma_heap_free(&ws->aligned_va_heap, va_hint, vma_size);
+         vma_heap_free_locked(ws, vma_heap_id, va_hint, vma_size);
          pthread_mutex_unlock(&ws->va_mtx);
       }
       CFRelease(ref);
@@ -513,9 +534,9 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
 
    struct radv_ioaccel_bo *bo = calloc(1, sizeof(*bo));
    if (!bo) {
-      if (uses_vma_heap) {
+      if (vma_heap_id != RADV_IOACCEL_VMA_NONE) {
          pthread_mutex_lock(&ws->va_mtx);
-         util_vma_heap_free(&ws->aligned_va_heap, va_hint, vma_size);
+         vma_heap_free_locked(ws, vma_heap_id, va_hint, vma_size);
          pthread_mutex_unlock(&ws->va_mtx);
       }
       CFRelease(ref);
@@ -535,9 +556,14 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
    bo->rsrc_id = rsrc_id;
    bo->alloc_size = alloc_size;
    bo->is_vram = is_vram;
-   bo->uses_vma_heap = uses_vma_heap;
-   bo->vma_addr = uses_vma_heap ? va_hint : 0;
-   bo->vma_size = uses_vma_heap ? vma_size : 0;
+   bo->vma_heap_id = vma_heap_id;
+   bo->vma_addr = (vma_heap_id != RADV_IOACCEL_VMA_NONE) ? va_hint : 0;
+   bo->vma_size = (vma_heap_id != RADV_IOACCEL_VMA_NONE) ? vma_size : 0;
+
+   if (is_vram)
+      atomic_fetch_add(&ws->allocated_vram, alloc_size);
+   else
+      atomic_fetch_add(&ws->allocated_gtt, alloc_size);
 
    pthread_mutex_lock(&ws->bo_list_mtx);
    list_addtail(&bo->global_link, &ws->bo_list);
@@ -559,9 +585,14 @@ radv_ioaccel_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *
    ws->bo_count--;
    pthread_mutex_unlock(&ws->bo_list_mtx);
 
-   if (bo->uses_vma_heap) {
+   if (bo->is_vram)
+      atomic_fetch_sub(&ws->allocated_vram, bo->alloc_size);
+   else
+      atomic_fetch_sub(&ws->allocated_gtt, bo->alloc_size);
+
+   if (bo->vma_heap_id != RADV_IOACCEL_VMA_NONE) {
       pthread_mutex_lock(&ws->va_mtx);
-      util_vma_heap_free(&ws->aligned_va_heap, bo->vma_addr, bo->vma_size);
+      vma_heap_free_locked(ws, bo->vma_heap_id, bo->vma_addr, bo->vma_size);
       pthread_mutex_unlock(&ws->va_mtx);
    }
 
@@ -682,7 +713,7 @@ radv_ioaccel_bo_wait_for_idle(struct radeon_winsys *_ws, struct radeon_winsys_bo
 
    struct timespec ts;
    clock_gettime(CLOCK_REALTIME, &ts);
-   ts.tv_sec += 2; /* 2-second safety watchdog */
+   ts.tv_sec += 5; /* 5-second safety watchdog */
 
    pthread_mutex_lock(&ws->global_inflight_mtx);
    while (ws->global_inflight_count > 0) {
@@ -775,7 +806,7 @@ radv_ioaccel_ctx_wait_idle(struct radeon_winsys_ctx *_ctx, enum amd_ip_type ip, 
 
    struct timespec ts;
    clock_gettime(CLOCK_REALTIME, &ts);
-   ts.tv_sec += 2; /* 2-second safety watchdog */
+   ts.tv_sec += 5; /* 5-second safety watchdog */
 
    pthread_mutex_lock(&ctx->inflight_mtx);
    while (ctx->inflight_count[ip] > 0) {
@@ -805,8 +836,17 @@ radv_ioaccel_ctx_set_pstate(struct radeon_winsys_ctx *_ctx, uint32_t pstate, uin
 static uint64_t
 radv_ioaccel_query_value(struct radeon_winsys *_ws, enum radeon_value_id value)
 {
-   (void)_ws;
+   struct radv_ioaccel_winsys *ws = radv_ioaccel_winsys(_ws);
    switch (value) {
+   case RADEON_ALLOCATED_VRAM:
+   case RADEON_VRAM_USAGE:
+      return (uint64_t)atomic_load(&ws->allocated_vram);
+   case RADEON_ALLOCATED_VRAM_VIS:
+   case RADEON_VRAM_VIS_USAGE:
+      return 0;
+   case RADEON_ALLOCATED_GTT:
+   case RADEON_GTT_USAGE:
+      return (uint64_t)atomic_load(&ws->allocated_gtt);
    case RADEON_TIMESTAMP: {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -902,7 +942,8 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
 
    pthread_cond_destroy(&ws->global_inflight_cond);
    pthread_mutex_destroy(&ws->global_inflight_mtx);
-   util_vma_heap_finish(&ws->aligned_va_heap);
+   util_vma_heap_finish(&ws->va_heap_64bit);
+   util_vma_heap_finish(&ws->va_heap_32bit);
    pthread_mutex_destroy(&ws->va_mtx);
    pthread_mutex_destroy(&ws->bo_list_mtx);
    free(ws);
@@ -916,12 +957,17 @@ radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys 
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    ws->info = *info;
+   atomic_init(&ws->allocated_vram, 0);
+   atomic_init(&ws->allocated_gtt, 0);
    pthread_mutex_init(&ws->bo_list_mtx, NULL);
    list_inithead(&ws->bo_list);
    pthread_mutex_init(&ws->va_mtx, NULL);
-   /* High-alignment 32-bit VA window inside 0x00000004_xxxxxxxx (matches address32_hi = 0x4) */
-   util_vma_heap_init(&ws->aligned_va_heap, 0x0000000480000000ULL, 0x7FFF0000ULL);
-   ws->aligned_va_heap.alloc_high = false;
+   /* 32-bit VA window inside 0x00000004_xxxxxxxx (matches address32_hi = 0x4) */
+   util_vma_heap_init(&ws->va_heap_32bit, 0x0000000480000000ULL, 0x7FFF0000ULL);
+   ws->va_heap_32bit.alloc_high = false;
+   /* 64-bit VA window [0x800000000, 0x2000000000) (96 GiB) for large / >4KB-aligned VRAM & GTT BOs */
+   util_vma_heap_init(&ws->va_heap_64bit, 0x0000000800000000ULL, 0x1800000000ULL);
+   ws->va_heap_64bit.alloc_high = false;
    pthread_mutex_init(&ws->global_inflight_mtx, NULL);
    pthread_cond_init(&ws->global_inflight_cond, NULL);
 
