@@ -19,6 +19,8 @@
 struct radv_ioaccel_ib {
    struct radv_ioaccel_bo *bo; /* owned by CS if owned == true */
    bool owned;
+   bool chained_from_prev;     /* GPU jumps here via CHAIN=1 from previous IB */
+   bool has_chain_slot;        /* last 4 DWs reserved as PKT3(PKT3_NOP, 2, 0) chain slot */
    uint64_t va;
    uint32_t cdw;
 };
@@ -28,6 +30,8 @@ struct radv_ioaccel_cs {
    struct radv_ioaccel_winsys *ws;
    enum amd_ip_type hw_ip;
    bool is_secondary;
+   bool chain_ib;
+   struct radv_ioaccel_cs *chained_to;
    VkResult status;
 
    struct radv_ioaccel_bo *ib_buffer;
@@ -60,7 +64,8 @@ ip_to_ioaccel_channel(enum amd_ip_type ip)
 }
 
 static void
-cs_add_ib_entry(struct radv_ioaccel_cs *cs, struct radv_ioaccel_bo *bo, bool owned, uint64_t va, uint32_t cdw)
+cs_add_ib_entry(struct radv_ioaccel_cs *cs, struct radv_ioaccel_bo *bo, bool owned,
+                bool chained_from_prev, bool has_chain_slot, uint64_t va, uint32_t cdw)
 {
    if (cs->num_ib_buffers == cs->max_num_ib_buffers) {
       unsigned new_max = MAX2(4u, cs->max_num_ib_buffers * 2u);
@@ -74,9 +79,32 @@ cs_add_ib_entry(struct radv_ioaccel_cs *cs, struct radv_ioaccel_bo *bo, bool own
    }
    cs->ib_buffers[cs->num_ib_buffers].bo = bo;
    cs->ib_buffers[cs->num_ib_buffers].owned = owned;
+   cs->ib_buffers[cs->num_ib_buffers].chained_from_prev = chained_from_prev;
+   cs->ib_buffers[cs->num_ib_buffers].has_chain_slot = has_chain_slot;
    cs->ib_buffers[cs->num_ib_buffers].va = va;
    cs->ib_buffers[cs->num_ib_buffers].cdw = cdw;
    cs->num_ib_buffers++;
+}
+
+static inline void
+cs_patch_chain(struct radv_ioaccel_ib *src_ib, uint64_t next_va, uint32_t next_cdw, bool pre_en)
+{
+   uint32_t *buf = (uint32_t *)src_ib->bo->cpu_ptr;
+   buf[src_ib->cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
+   buf[src_ib->cdw - 3] = (uint32_t)(next_va & 0xFFFFFFFFu);
+   buf[src_ib->cdw - 2] = (uint32_t)(next_va >> 32);
+   buf[src_ib->cdw - 1] = (1u << 20) /* CHAIN */ | (1u << 23) /* VALID */ |
+                          (pre_en ? (1u << 21) : 0u) | (next_cdw & 0xFFFFFu);
+}
+
+static inline void
+cs_clear_chain(struct radv_ioaccel_ib *src_ib)
+{
+   uint32_t *buf = (uint32_t *)src_ib->bo->cpu_ptr;
+   buf[src_ib->cdw - 4] = PKT3(PKT3_NOP, 2, 0);
+   buf[src_ib->cdw - 3] = 0u;
+   buf[src_ib->cdw - 2] = 0u;
+   buf[src_ib->cdw - 1] = 0u;
 }
 
 static VkResult
@@ -150,6 +178,8 @@ radv_ioaccel_cs_create(struct radeon_winsys *_ws, enum amd_ip_type ip_type, bool
    cs->ws = ws;
    cs->hw_ip = ip_type;
    cs->is_secondary = is_secondary;
+   cs->chain_ib = !is_secondary && (ip_type == AMD_IP_GFX || ip_type == AMD_IP_COMPUTE);
+   cs->chained_to = NULL;
    cs->status = VK_SUCCESS;
 
    /* Initial 64 KiB IB chunk */
@@ -185,6 +215,7 @@ radv_ioaccel_cs_reset(struct ac_cmdbuf *_cs)
 
    cs->base.cdw = 0;
    cs->base.reserved_dw = 0;
+   cs->chained_to = NULL;
    cs->status = VK_SUCCESS;
    cs->last_cp_dma_header = NULL;
 
@@ -221,11 +252,32 @@ radv_ioaccel_cs_finalize(struct ac_cmdbuf *_cs)
    struct radv_ioaccel_cs *cs = radv_ioaccel_cs(_cs);
 
    if (cs->ib_buffer) {
-      radv_ioaccel_cs_pad(_cs, 0);
-      cs_add_ib_entry(cs, cs->ib_buffer, true, cs->ib_buffer->base.va, cs->base.cdw);
+      bool has_chain_slot = false;
+      if (cs->chain_ib) {
+         /* Pad leaving 4 DWs at the 64B boundary for GFX10.3 IB1 CHAIN=1 slot */
+         radv_ioaccel_cs_pad(_cs, 4);
+         cs_emit_nops(cs, 4);
+         has_chain_slot = true;
+      } else {
+         radv_ioaccel_cs_pad(_cs, 0);
+      }
+
+      /* If previous owned IB in this CS has a chain slot, chain it to this new IB */
+      bool chained = false;
+      if (cs->chain_ib && cs->num_ib_buffers > 0) {
+         struct radv_ioaccel_ib *prev = &cs->ib_buffers[cs->num_ib_buffers - 1];
+         if (prev->owned && prev->has_chain_slot && cs->base.cdw <= 0xFFFFFu) {
+            cs_patch_chain(prev, cs->ib_buffer->base.va, cs->base.cdw, false);
+            chained = true;
+         }
+      }
+
+      cs_add_ib_entry(cs, cs->ib_buffer, true, chained, has_chain_slot,
+                      cs->ib_buffer->base.va, cs->base.cdw);
       cs->ib_buffer = NULL;
    }
 
+   cs->chained_to = NULL;
    return cs->status;
 }
 
@@ -241,7 +293,8 @@ radv_ioaccel_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
    radv_ioaccel_cs_finalize(_cs);
 
    uint64_t new_size = MAX2((uint64_t)(min_size + 32u) * 4ULL, (uint64_t)(cs->base.max_dw + 16u) * 8ULL);
-   new_size = MIN2(new_size, 4ULL * 1024ULL * 1024ULL);
+   /* Keep single IB <= 2 MiB (512K DWs < 20-bit IB1 CHAIN size field) */
+   new_size = MIN2(new_size, 2ULL * 1024ULL * 1024ULL);
    if (cs_alloc_new_ib(cs, (uint32_t)new_size) != VK_SUCCESS) {
       cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
       cs->base.cdw = 0;
@@ -249,19 +302,43 @@ radv_ioaccel_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
 }
 
 static bool
-radv_ioaccel_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_en)
+radv_ioaccel_cs_chain(struct ac_cmdbuf *_cs, struct ac_cmdbuf *_next_cs, bool pre_en)
 {
-   (void)cs;
-   (void)next_cs;
-   (void)pre_en;
-   /* Multi-IB submission is handled cleanly via 0x10001 SubmitCommand tokens */
-   return false;
+   struct radv_ioaccel_cs *cs = radv_ioaccel_cs(_cs);
+   struct radv_ioaccel_cs *next_cs = radv_ioaccel_cs(_next_cs);
+
+   if (!cs->chain_ib || !next_cs->chain_ib || cs->hw_ip != next_cs->hw_ip)
+      return false;
+   if (cs->num_ib_buffers == 0 || next_cs->num_ib_buffers == 0)
+      return false;
+
+   struct radv_ioaccel_ib *tail = &cs->ib_buffers[cs->num_ib_buffers - 1];
+   struct radv_ioaccel_ib *head = &next_cs->ib_buffers[0];
+   if (!tail->owned || !tail->has_chain_slot || !head->bo || head->cdw == 0 || head->cdw > 0xFFFFFu)
+      return false;
+
+   /* Do not chain if next_cs has multiple unchained top-level IBs (e.g. from secondaries) */
+   for (unsigned i = 1; i < next_cs->num_ib_buffers; i++) {
+      if (!next_cs->ib_buffers[i].chained_from_prev)
+         return false;
+   }
+
+   cs_patch_chain(tail, head->va, head->cdw, pre_en);
+   cs->chained_to = next_cs;
+   return true;
 }
 
 static void
-radv_ioaccel_cs_unchain(struct ac_cmdbuf *cs)
+radv_ioaccel_cs_unchain(struct ac_cmdbuf *_cs)
 {
-   (void)cs;
+   struct radv_ioaccel_cs *cs = radv_ioaccel_cs(_cs);
+   if (!cs->chained_to || cs->num_ib_buffers == 0)
+      return;
+
+   struct radv_ioaccel_ib *tail = &cs->ib_buffers[cs->num_ib_buffers - 1];
+   if (tail->owned && tail->has_chain_slot)
+      cs_clear_chain(tail);
+   cs->chained_to = NULL;
 }
 
 static void
@@ -290,6 +367,7 @@ radv_ioaccel_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_
 
    for (unsigned i = 0; i < child->num_ib_buffers; i++) {
       cs_add_ib_entry(parent, child->ib_buffers[i].bo, false,
+                      child->ib_buffers[i].chained_from_prev, false,
                       child->ib_buffers[i].va, child->ib_buffers[i].cdw);
    }
 }
@@ -356,7 +434,7 @@ append_cs_list(struct ac_cmdbuf **list, unsigned count, struct submit_ib_desc **
       uint32_t ch = ip_to_ioaccel_channel(cs->hw_ip);
       for (unsigned j = 0; j < cs->num_ib_buffers; j++) {
          struct radv_ioaccel_ib *ib = &cs->ib_buffers[j];
-         if (!ib->bo || ib->cdw == 0)
+         if (!ib->bo || ib->cdw == 0 || ib->chained_from_prev)
             continue;
          if (*out_num == *out_cap) {
             unsigned nc = MAX2(8u, (*out_cap) * 2u);
@@ -807,12 +885,14 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       }
    }
 
-   /* Submit in chunks of <= 4 IBs per segment (matching AMDRadeonX6000.kext HW flush batch) */
+   /* Submit same-channel IBs atomically in one cq_submit (up to 12 top-level IB1s;
+    * with IB1 CHAIN=1 enabled, GFX/Compute frames collapse to <= 3 top-level IB1s).
+    */
    VkResult res = VK_SUCCESS;
    for (unsigned off = 0; off < num_ibs; ) {
       uint32_t ch = ibs[off].channel_idx;
       unsigned cnt = 1;
-      while (cnt < 4 && off + cnt < num_ibs && ibs[off + cnt].channel_idx == ch)
+      while (cnt < 12 && off + cnt < num_ibs && ibs[off + cnt].channel_idx == ch)
          cnt++;
 
       bool is_first = (off == 0);

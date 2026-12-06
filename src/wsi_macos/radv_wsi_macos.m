@@ -26,6 +26,7 @@
 
 #include "radv_device.h"
 #include "radv_entrypoints.h"
+#include "radv_image.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_queue.h"
@@ -59,12 +60,46 @@ struct radv_macos_swapchain_image {
    VkFence copy_fence;
 };
 
+struct radv_macos_present_box {
+   atomic_int refcount;
+   pthread_mutex_t mtx;
+   IOSurfaceRef pending_surf;
+   bool scheduled;
+   bool destroyed;
+};
+
+static struct radv_macos_present_box *
+present_box_create(void)
+{
+   struct radv_macos_present_box *b = calloc(1, sizeof(*b));
+   if (!b)
+      return NULL;
+   atomic_init(&b->refcount, 1);
+   pthread_mutex_init(&b->mtx, NULL);
+   return b;
+}
+
+static void
+present_box_unref(struct radv_macos_present_box *b)
+{
+   if (!b)
+      return;
+   if (atomic_fetch_sub(&b->refcount, 1) == 1) {
+      if (b->pending_surf)
+         CFRelease(b->pending_surf);
+      pthread_mutex_destroy(&b->mtx);
+      free(b);
+   }
+}
+
 struct radv_macos_swapchain {
    struct vk_object_base base;
    struct radv_device *device;
    struct radv_macos_surface *surface;
-   CALayer *layer;
+   CALayer *parent_layer;
+   CALayer *content_layer;
    pthread_mutex_t lock;
+   struct radv_macos_present_box *present_box;
    VkFormat format;
    VkExtent2D extent;
    uint32_t stride;
@@ -77,6 +112,9 @@ struct radv_macos_swapchain {
    /* Optional zero-overhead telemetry / lossless frame dump (env-gated) */
    uint32_t sc_id;
    bool stats_enabled;
+   bool debug_slots;
+   uint32_t debug_acquire_count;
+   uint32_t debug_present_count;
    uint64_t present_count;
    uint64_t first_present_ns;
    uint64_t last_present_ns;
@@ -382,6 +420,29 @@ destroy_swapchain_image(struct radv_device *device, struct radv_macos_swapchain_
    memset(img, 0, sizeof(*img));
 }
 
+static void
+detach_content_layer(CALayer *sub)
+{
+   if (!sub)
+      return;
+   @autoreleasepool {
+      CFRetain((CFTypeRef)sub);
+      void (^detach_blk)(void) = ^{
+         [CATransaction begin];
+         [CATransaction setDisableActions:YES];
+         sub.contents = nil;
+         [sub removeFromSuperlayer];
+         [CATransaction commit];
+         CFRelease((CFTypeRef)sub);
+      };
+      if ([NSThread isMainThread]) {
+         detach_blk();
+      } else {
+         dispatch_async(dispatch_get_main_queue(), detach_blk);
+      }
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_CreateSwapchainKHR(VkDevice _device,
                         const VkSwapchainCreateInfoKHR *pCreateInfo,
@@ -407,9 +468,49 @@ radv_CreateSwapchainKHR(VkDevice _device,
 
    sc->device = device;
    sc->surface = surf;
-   sc->layer = surf->layer;
-   CFRetain((CFTypeRef)sc->layer);
+   sc->parent_layer = surf->layer;
+   CFRetain((CFTypeRef)sc->parent_layer);
    pthread_mutex_init(&sc->lock, NULL);
+   sc->present_box = present_box_create();
+   if (!sc->present_box) {
+      CFRelease((CFTypeRef)sc->parent_layer);
+      pthread_mutex_destroy(&sc->lock);
+      vk_object_free(&device->vk, pAllocator, sc);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   /* Create an isolated plain CALayer sublayer to host IOSurface contents so we never
+    * overwrite winemac.so's CAMetalLayer.contents directly or disturb WindowServer.
+    */
+   @autoreleasepool {
+      CALayer *parent = sc->parent_layer;
+      CALayer *sub = [[CALayer alloc] init];
+      sub.opaque = YES;
+      sub.contentsGravity = kCAGravityResize;
+      sub.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+      CGFloat scale = parent.contentsScale;
+      sub.contentsScale = (scale > 0.0) ? scale : 1.0;
+      sub.frame = parent.bounds;
+      sc->content_layer = sub; /* +1 retain from alloc/init */
+
+      CFRetain((CFTypeRef)parent);
+      CFRetain((CFTypeRef)sub);
+      void (^attach_sublayer)(void) = ^{
+         [CATransaction begin];
+         [CATransaction setDisableActions:YES];
+         sub.frame = parent.bounds;
+         [parent addSublayer:sub];
+         [CATransaction commit];
+         CFRelease((CFTypeRef)sub);
+         CFRelease((CFTypeRef)parent);
+      };
+      if ([NSThread isMainThread]) {
+         attach_sublayer();
+      } else {
+         dispatch_async(dispatch_get_main_queue(), attach_sublayer);
+      }
+   }
+
    sc->format = pCreateInfo->imageFormat;
    sc->extent = pCreateInfo->imageExtent;
    if (sc->extent.width == 0 || sc->extent.height == 0)
@@ -429,6 +530,8 @@ radv_CreateSwapchainKHR(VkDevice _device,
    sc->sc_id = atomic_fetch_add(&g_next_sc_id, 1u);
    const char *stats_env = getenv("ACCELVK_WSI_STATS");
    sc->stats_enabled = (stats_env && stats_env[0] == '1');
+   const char *dbg_slots_env = getenv("ACCELVK_WSI_DEBUG_SLOTS");
+   sc->debug_slots = (dbg_slots_env && dbg_slots_env[0] == '1');
    sc->min_dt_ms = 1e9;
    sc->max_dt_ms = 0.0;
    sc->dump_dir = getenv("ACCELVK_WSI_DUMP_DIR");
@@ -640,9 +743,22 @@ radv_CreateSwapchainKHR(VkDevice _device,
 fail:
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
+   if (sc->present_box) {
+      pthread_mutex_lock(&sc->present_box->mtx);
+      sc->present_box->destroyed = true;
+      if (sc->present_box->pending_surf) {
+         CFRelease(sc->present_box->pending_surf);
+         sc->present_box->pending_surf = NULL;
+      }
+      pthread_mutex_unlock(&sc->present_box->mtx);
+      present_box_unref(sc->present_box);
+   }
+   detach_content_layer(sc->content_layer);
+   if (sc->content_layer)
+      CFRelease((CFTypeRef)sc->content_layer);
+   if (sc->parent_layer)
+      CFRelease((CFTypeRef)sc->parent_layer);
    pthread_mutex_destroy(&sc->lock);
-   if (sc->layer)
-      CFRelease((CFTypeRef)sc->layer);
    vk_object_free(&device->vk, pAllocator, sc);
    return result;
 }
@@ -659,6 +775,18 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
    if (device->ws)
       device->ws->bo_wait_for_idle(device->ws, NULL);
 
+   if (sc->present_box) {
+      pthread_mutex_lock(&sc->present_box->mtx);
+      sc->present_box->destroyed = true;
+      if (sc->present_box->pending_surf) {
+         CFRelease(sc->present_box->pending_surf);
+         sc->present_box->pending_surf = NULL;
+      }
+      pthread_mutex_unlock(&sc->present_box->mtx);
+      present_box_unref(sc->present_box);
+      sc->present_box = NULL;
+   }
+
    if (sc->stats_enabled && sc->present_count > 1 && sc->last_present_ns > sc->first_present_ns) {
       double total_s = (double)(sc->last_present_ns - sc->first_present_ns) / 1e9;
       double avg_fps = (double)(sc->present_count - 1) / total_s;
@@ -667,11 +795,14 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
               avg_fps, sc->min_dt_ms, sc->max_dt_ms);
    }
 
+   detach_content_layer(sc->content_layer);
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
+   if (sc->content_layer)
+      CFRelease((CFTypeRef)sc->content_layer);
+   if (sc->parent_layer)
+      CFRelease((CFTypeRef)sc->parent_layer);
    pthread_mutex_destroy(&sc->lock);
-   if (sc->layer)
-      CFRelease((CFTypeRef)sc->layer);
    vk_object_free(&device->vk, pAllocator, sc);
 }
 
@@ -700,8 +831,19 @@ radv_AcquireNextImage2KHR(VkDevice _device, const VkAcquireNextImageInfoKHR *pAc
    pthread_mutex_lock(&sc->lock);
    uint32_t idx = sc->next_acquire_idx;
    sc->next_acquire_idx = (idx + 1u) % sc->image_count;
+   uint32_t dbg_acq = 0;
+   bool log_acq = sc->debug_slots && sc->extent.width >= 800u && sc->debug_acquire_count < 30u;
+   if (log_acq)
+      dbg_acq = ++sc->debug_acquire_count;
    pthread_mutex_unlock(&sc->lock);
    *pImageIndex = idx;
+
+   if (log_acq) {
+      fprintf(stderr, "radv-wsi-slot: acquire#%u sc#%u img_idx=%u sem=%p fence=%p\n",
+              dbg_acq, sc->sc_id, idx,
+              (void *)(uintptr_t)pAcquireInfo->semaphore,
+              (void *)(uintptr_t)pAcquireInfo->fence);
+   }
 
    if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(vk_semaphore, sem, pAcquireInfo->semaphore);
@@ -772,6 +914,7 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       struct radv_macos_swapchain_image *img = &sc->images[img_idx];
 
       /* 1. Reset fence unconditionally and submit pre-recorded GPU copy waiting on all render-finished semaphores */
+      uint64_t t_copy0 = sc->debug_slots ? wsi_monotonic_ns() : 0;
       disp->ResetFences(vk_dev, 1, &img->copy_fence);
       VkSubmitInfo si = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -785,6 +928,7 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       if (res == VK_SUCCESS)
          res = disp->WaitForFences(vk_dev, 1, &img->copy_fence, VK_TRUE, RADV_MACOS_WSI_FENCE_TIMEOUT_NS);
       disp->ResetFences(vk_dev, 1, &img->copy_fence);
+      uint64_t t_copy1 = sc->debug_slots ? wsi_monotonic_ns() : 0;
 
       if (res != VK_SUCCESS) {
          fprintf(stderr, "radv-wsi-macos: present copy submit/wait failed: VkResult=%d\n", (int)res);
@@ -856,6 +1000,10 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       }
       bool do_dump = false;
       uint64_t dump_idx = 0;
+      uint32_t dbg_pres = 0;
+      bool log_pres = sc->debug_slots && sc->extent.width >= 800u && sc->debug_present_count < 30u;
+      if (log_pres)
+         dbg_pres = ++sc->debug_present_count;
       if (sc->dump_dir && sc->dump_count > 0 && sc->dumped_frames < sc->dump_count) {
          bool active = sc->dump_trigger ? (access(sc->dump_trigger, F_OK) == 0)
                                         : (frame_num >= sc->dump_start);
@@ -865,6 +1013,27 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          }
       }
       pthread_mutex_unlock(&sc->lock);
+
+      if (log_pres) {
+         struct radv_image *rimg = radv_image_from_handle(img->image);
+         uint64_t img_va = rimg ? rimg->bindings[0].addr : 0;
+         uint32_t fnv = 2166136261u;
+         uint32_t nz = 0;
+         size_t step = MAX2((size_t)4, total_bytes / 256u) & ~((size_t)3u);
+         uint32_t samples = 0;
+         for (size_t off = 0; off + 4 <= total_bytes && samples < 256u; off += step, samples++) {
+            uint32_t px = *(const uint32_t *)(dst + off);
+            if ((px & 0x00FFFFFFu) != 0)
+               nz++;
+            fnv ^= px;
+            fnv *= 16777619u;
+         }
+         fprintf(stderr, "radv-wsi-slot: present#%u frame=%llu sc#%u img_idx=%u wait_sems=%u img_va=0x%llx copy_ms=%.2f nz=%u/%u hash=0x%08x\n",
+                 dbg_pres, (unsigned long long)frame_num, sc->sc_id, img_idx,
+                 (s == 0) ? pPresentInfo->waitSemaphoreCount : 0u,
+                 (unsigned long long)img_va, (double)(t_copy1 - t_copy0) / 1e6,
+                 nz, samples, fnv);
+      }
 
       if (do_dump) {
          char path[512];
@@ -879,24 +1048,60 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       }
       IOSurfaceUnlock(img->iosurface, 0, NULL);
 
-      /* 3. Hand IOSurface to QuartzCore CALayer for WindowServer compositing (zero Metal) */
+      /* 3. Update private plain CALayer sublayer with coalesced main-thread CATransaction */
       @autoreleasepool {
-         CALayer *layer = sc->layer;
-         IOSurfaceRef surf = img->iosurface;
-         CFRetain(surf);
-         CFRetain((CFTypeRef)layer);
-         void (^apply_present)(void) = ^{
+         CALayer *sub = sc->content_layer;
+         CALayer *parent = sc->parent_layer;
+         if ([NSThread isMainThread]) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            layer.contents = (id)surf;
+            if (parent)
+               sub.frame = parent.bounds;
+            sub.contents = (id)img->iosurface;
             [CATransaction commit];
-            CFRelease(surf);
-            CFRelease((CFTypeRef)layer);
-         };
-         if ([NSThread isMainThread]) {
-            apply_present();
          } else {
-            dispatch_async(dispatch_get_main_queue(), apply_present);
+            struct radv_macos_present_box *box = sc->present_box;
+            bool schedule_blk = false;
+            pthread_mutex_lock(&box->mtx);
+            if (!box->destroyed) {
+               if (box->pending_surf)
+                  CFRelease(box->pending_surf);
+               box->pending_surf = img->iosurface;
+               CFRetain(box->pending_surf);
+               if (!box->scheduled) {
+                  box->scheduled = true;
+                  atomic_fetch_add(&box->refcount, 1);
+                  schedule_blk = true;
+               }
+            }
+            pthread_mutex_unlock(&box->mtx);
+
+            if (schedule_blk) {
+               CFRetain((CFTypeRef)sub);
+               CFRetain((CFTypeRef)parent);
+               dispatch_async(dispatch_get_main_queue(), ^{
+                  IOSurfaceRef to_show = NULL;
+                  pthread_mutex_lock(&box->mtx);
+                  box->scheduled = false;
+                  if (!box->destroyed && box->pending_surf) {
+                     to_show = box->pending_surf;
+                     box->pending_surf = NULL;
+                  }
+                  pthread_mutex_unlock(&box->mtx);
+
+                  if (to_show) {
+                     [CATransaction begin];
+                     [CATransaction setDisableActions:YES];
+                     sub.frame = parent.bounds;
+                     sub.contents = (id)to_show;
+                     [CATransaction commit];
+                     CFRelease(to_show);
+                  }
+                  CFRelease((CFTypeRef)parent);
+                  CFRelease((CFTypeRef)sub);
+                  present_box_unref(box);
+               });
+            }
          }
       }
 

@@ -537,6 +537,22 @@ index fbf31ce..9d6d83a 100644
  
  void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
  
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index 4365607..54ae4c7 100644
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -698,9 +698,11 @@ radv_emit_graphics(struct radv_device *device, struct radv_cmd_stream *cs)
+       return;
+ 
+    if (!device->uses_shadow_regs) {
++#ifndef __APPLE__
+       ac_pm4_cmd_add(pm4, PKT3(PKT3_CONTEXT_CONTROL, 1, 0));
+       ac_pm4_cmd_add(pm4, S_281_UPDATE_LOAD_ENABLES(1));
+       ac_pm4_cmd_add(pm4, S_282_UPDATE_SHADOW_ENABLES(1));
++#endif
+ 
+       if (has_clear_state) {
+          ac_pm4_cmd_add(pm4, PKT3(PKT3_CLEAR_STATE, 0, 0));
 diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
 index a03c6fc..4921c5b 100644
 --- a/src/amd/vulkan/radv_wsi.c
