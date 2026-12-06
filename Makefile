@@ -8,10 +8,14 @@ BUILD_DIR := build
 GATE1_BIN := $(BUILD_DIR)/gate1_pm4_write_data
 GATE2_BIN := $(BUILD_DIR)/gate2_rdna2_compute
 GATE3A_BIN := $(BUILD_DIR)/gate3a_winsys_primitives
+GATE3B_BIN := $(BUILD_DIR)/gate3b_vk_compute_smoke
 
-.PHONY: all clean
+.PHONY: all radv clean
 
-all: $(GATE1_BIN) $(GATE2_BIN) $(GATE3A_BIN)
+all: $(GATE1_BIN) $(GATE2_BIN) $(GATE3A_BIN) $(GATE3B_BIN)
+
+radv:
+	./scripts/build_radv_macos.sh
 
 $(GATE1_BIN): probes/gate1_pm4_write_data.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -21,6 +25,9 @@ $(GATE2_BIN): probes/gate2_rdna2_compute.c probes/ioaccel_common.h | $(BUILD_DIR
 
 $(GATE3A_BIN): probes/gate3a_winsys_primitives.c probes/ioaccel_common.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+$(GATE3B_BIN): probes/gate3b_vk_compute_smoke.c probes/shaders/gate3b_write_u32_spv.h probes/shaders/gate3b_atomic_u64_spv.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ithird_party/mesa/include $< -o $@ $(LDFLAGS)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)

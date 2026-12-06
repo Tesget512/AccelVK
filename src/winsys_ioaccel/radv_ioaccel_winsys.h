@@ -1,0 +1,263 @@
+/*
+ * AccelVK Clean-Room IOAccelerator Winsys for Mesa RADV (macOS x86_64)
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef RADV_IOACCEL_WINSYS_H
+#define RADV_IOACCEL_WINSYS_H
+
+#include <Block.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ac_gpu_info.h"
+#include "radv_radeon_winsys.h"
+#include "util/list.h"
+#include "vk_sync.h"
+
+/* Public winsys info structure expected by radv_physical_device.c */
+struct radeon_winsys_info {
+   struct radeon_info base;
+   struct vk_sync_type syncobj_sync_type;
+   uint32_t global_priority_mask;
+};
+
+VkResult radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *info);
+VkResult radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys **out_ws);
+
+/* IOAccelerator Clean-Room ABI definitions (empirically verified in Gate 0-3A) */
+#define RADV_IOACCEL_NEW_RESOURCE_ARGS_SIZE 0x988u
+#define RADV_IOACCEL_HW_INFO_SIZE           0x204u /* 516 bytes, sel 0x100 */
+#define RADV_IOACCEL_CHANNEL_GFX            1u
+#define RADV_IOACCEL_CHANNEL_COMPUTE        2u
+#define RADV_IOACCEL_CHANNEL_SDMA0          3u
+#define RADV_IOACCEL_KCMD_SIGNAL_EVENT      6u
+#define RADV_IOACCEL_KCMD_WAIT_EVENT        7u
+#define RADV_IOACCEL_WAIT_TIMEOUT_NS        (2ULL * 1000000000ULL)
+
+typedef struct __attribute__((packed)) {
+   uint32_t type;             /* +0x00: 0x00 = Shared SysMem, 0x40 = Private VRAM */
+   uint32_t cache_mode;       /* +0x04: 0x00 = Default WB, 0x400 = WC */
+   uint16_t plane_width;      /* +0x08: 1 */
+   uint16_t plane_height;     /* +0x0a: 1 */
+   uint16_t plane_bpe;        /* +0x0c: 1 */
+   uint16_t _pad0e;
+   uint64_t vid_mem_size;     /* +0x10: VRAM size */
+   uint64_t sys_mem_size;     /* +0x18: SysMem backing size */
+   uint8_t  faces;            /* +0x20: 1 */
+   uint8_t  mipmaps;          /* +0x21: 1 */
+   uint8_t  samples;          /* +0x22: 0 */
+   uint8_t  usage;            /* +0x23: 1 */
+   uint32_t flags;            /* +0x24: 0x40 shared, 0x2470 private VRAM */
+   uint64_t _pad28;
+   uint64_t gpu_va_hint;      /* +0x30: optional fixed GPU VA */
+   uint64_t gpu_va_len;       /* +0x38: optional fixed GPU VA length */
+   uint64_t client_addr;      /* +0x40 */
+   uint64_t client_addr2;     /* +0x48 */
+   uint64_t vid_mem_size2;    /* +0x50 */
+   uint64_t sys_mem_size2;    /* +0x58 */
+   uint8_t  _pad60[0x0a];
+   uint8_t  amd_storage_cls;  /* +0x6a: 0x04 Private VRAM, 0x00 Shared */
+   uint8_t  _pad6b[0x3d];
+   uint64_t amd_vid_mem_size; /* +0xa8 */
+   uint8_t  _padb0[0x50];
+   uint32_t amd_is_vram;      /* +0x100: 1 Private VRAM, 0 Shared */
+   uint32_t amd_buf_flags;    /* +0x104: 0x1000 */
+   uint8_t  _pad108[0x880];
+} radv_ioaccel_new_rsrc_args_t;
+
+typedef struct __attribute__((packed)) {
+   uint32_t version;
+   uint32_t count;
+   struct __attribute__((packed)) {
+      uint32_t kcmd_shmem_id;
+      uint32_t seglist_shmem_id;
+      uint64_t notify_1;
+      uint64_t notify_2;
+   } cmds[1];
+} radv_ioaccel_submit_args_t;
+
+typedef struct __attribute__((packed)) {
+   uint64_t seglist_id;
+   uint32_t count;
+   uint32_t flags_or_len;
+} radv_ioaccel_seglist_hdr_t;
+
+typedef struct __attribute__((packed)) {
+   uint32_t start_offset;
+   uint32_t end_offset;
+} radv_ioaccel_kcmd_range_t;
+
+typedef struct __attribute__((packed)) {
+   uint64_t kernel_command_id;
+   uint32_t kcmd_start_offset;
+   uint32_t kcmd_end_offset;
+   uint32_t total_resources;
+   uint32_t resource_group_count;
+} radv_ioaccel_seg_rsrc_hdr_t;
+
+typedef struct __attribute__((packed)) {
+   uint32_t resource_id[6];
+   uint64_t resource_size[6];
+   uint16_t resource_flags[6];
+   uint16_t next_group;
+   uint16_t count;
+} radv_ioaccel_rsrc_group_t;
+
+typedef struct __attribute__((packed)) {
+   uint32_t type;            /* 0x10000 */
+   uint32_t size;            /* 0x10 */
+   uint32_t channel_idx;     /* 1=GFX, 2=Compute/ACE, 3..6=SDMA */
+   uint32_t ext_noop_offset; /* 0 */
+} radv_ioaccel_kcmd_set_channel_t;
+
+typedef struct __attribute__((packed)) {
+   uint32_t type;            /* 0x10001 */
+   uint32_t size;            /* 0x20 */
+   uint64_t ib_gpu_addr;
+   uint32_t ib_size_dwords;
+   uint32_t resource_id;
+   uint64_t flags;
+} radv_ioaccel_kcmd_submit_ib_t;
+
+typedef struct __attribute__((packed)) {
+   uint32_t type;            /* 6=Signal, 7=Wait */
+   uint32_t size;            /* 0x18 */
+   uint32_t event_name;
+   uint32_t reserved;
+   uint64_t value;
+} radv_ioaccel_kcmd_event_t;
+
+typedef struct __attribute__((packed)) {
+   uint32_t event_name;
+   uint32_t _pad04;
+   uint64_t global_trace_id;
+   uint64_t options;
+} radv_ioaccel_mtlevent_t;
+
+typedef void (^radv_ioaccel_fence_block_t)(uint64_t ts1, uint64_t ts2, uint32_t status);
+
+typedef CFTypeRef    (*pfn_IOAccelDeviceCreate)(io_service_t);
+typedef io_connect_t (*pfn_IOAccelDeviceGetConnect)(CFTypeRef);
+typedef IOReturn     (*pfn_IOAccelDeviceGetConfig64)(CFTypeRef, uint32_t *, uint32_t *, uint64_t *, uint64_t *, uint32_t *);
+typedef CFTypeRef    (*pfn_IOAccelSharedCreate)(CFTypeRef);
+typedef io_connect_t (*pfn_IOAccelSharedGetConnect)(CFTypeRef);
+typedef IOReturn     (*pfn_IOAccelSharedCreateDeviceShmem)(CFTypeRef, uint32_t, void **, uint32_t *, uint32_t *);
+typedef IOReturn     (*pfn_IOAccelSharedDestroyDeviceShmem)(CFTypeRef, uint32_t);
+typedef CFTypeRef    (*pfn_IOAccelResourceCreate)(CFTypeRef, const void *, size_t);
+typedef uint64_t     (*pfn_IOAccelResourceGetGPUVA)(CFTypeRef);
+typedef void *       (*pfn_IOAccelResourceGetDataBytes)(CFTypeRef);
+typedef void *       (*pfn_IOAccelResourceGetClientShared)(CFTypeRef, void **);
+typedef CFTypeRef    (*pfn_IOAccelCommandQueueCreateWithQoS)(CFTypeRef, uint32_t);
+typedef void         (*pfn_IOAccelCommandQueueSetDispatchQueue)(CFTypeRef, dispatch_queue_t);
+typedef IOReturn     (*pfn_IOAccelCommandQueueSubmitCommandBuffers)(CFTypeRef, const radv_ioaccel_submit_args_t *);
+
+typedef struct {
+   void *lib;
+   pfn_IOAccelDeviceCreate                     dev_create;
+   pfn_IOAccelDeviceGetConnect                 dev_connect;
+   pfn_IOAccelDeviceGetConfig64                dev_get_config64;
+   pfn_IOAccelSharedCreate                     sh_create;
+   pfn_IOAccelSharedGetConnect                 sh_connect;
+   pfn_IOAccelSharedCreateDeviceShmem          shmem_new;
+   pfn_IOAccelSharedDestroyDeviceShmem         shmem_del;
+   pfn_IOAccelResourceCreate                   res_create;
+   pfn_IOAccelResourceGetGPUVA                 res_gpuva;
+   pfn_IOAccelResourceGetDataBytes             res_cpu;
+   pfn_IOAccelResourceGetClientShared          res_cshared;
+   pfn_IOAccelCommandQueueCreateWithQoS        cq_create;
+   pfn_IOAccelCommandQueueSetDispatchQueue     cq_setdq;
+   pfn_IOAccelCommandQueueSubmitCommandBuffers cq_submit;
+} radv_ioaccel_api_t;
+
+struct radv_ioaccel_bo {
+   struct radeon_winsys_bo base;
+   CFTypeRef ref;
+   void *cpu_ptr;
+   uint32_t rsrc_id;
+   uint64_t alloc_size;
+   bool is_vram;
+   struct list_head global_link;
+};
+
+struct radv_ioaccel_winsys {
+   struct radeon_winsys base;
+   struct radeon_info info;
+   radv_ioaccel_api_t api;
+   io_service_t svc;
+   CFTypeRef dev;
+   CFTypeRef shared;
+
+   pthread_mutex_t bo_list_mtx;
+   struct list_head bo_list;
+   uint32_t bo_count;
+
+   pthread_mutex_t va_mtx;
+   uint64_t next_aligned_va;
+};
+
+struct radv_ioaccel_ctx {
+   struct radv_ioaccel_winsys *ws;
+   CFTypeRef cq[AMD_NUM_IP_TYPES];
+   dispatch_queue_t dq[AMD_NUM_IP_TYPES];
+
+   pthread_mutex_t inflight_mtx;
+   pthread_cond_t inflight_cond;
+   uint64_t inflight_count[AMD_NUM_IP_TYPES];
+};
+
+struct radv_ioaccel_sync_state {
+   atomic_int refcount;
+   pthread_mutex_t mtx;
+   pthread_cond_t cond;
+   bool signaled;
+
+   struct radv_ioaccel_winsys *ws;
+   radv_ioaccel_mtlevent_t ev;
+   bool has_ev;
+   uint64_t ev_val;
+};
+
+struct radv_ioaccel_sync {
+   struct vk_sync base;
+   struct radv_ioaccel_sync_state *state;
+};
+
+static inline struct radv_ioaccel_winsys *
+radv_ioaccel_winsys(struct radeon_winsys *base)
+{
+   return (struct radv_ioaccel_winsys *)base;
+}
+
+static inline struct radv_ioaccel_bo *
+radv_ioaccel_bo(struct radeon_winsys_bo *base)
+{
+   return (struct radv_ioaccel_bo *)base;
+}
+
+static inline struct radv_ioaccel_ctx *
+radv_ioaccel_ctx(struct radeon_winsys_ctx *base)
+{
+   return (struct radv_ioaccel_ctx *)base;
+}
+
+bool radv_ioaccel_api_load(radv_ioaccel_api_t *api);
+void radv_ioaccel_api_unload(radv_ioaccel_api_t *api);
+IOReturn radv_ioaccel_mtlevent_create(struct radv_ioaccel_winsys *ws, radv_ioaccel_mtlevent_t *out_ev);
+IOReturn radv_ioaccel_mtlevent_destroy(struct radv_ioaccel_winsys *ws, const radv_ioaccel_mtlevent_t *ev);
+
+extern const struct vk_sync_type radv_ioaccel_sync_type;
+struct radv_ioaccel_sync_state *radv_ioaccel_sync_get_state_ref(struct vk_sync *sync);
+void radv_ioaccel_sync_state_unref(struct radv_ioaccel_sync_state *st);
+void radv_ioaccel_sync_state_signal_cpu(struct radv_ioaccel_sync_state *st);
+bool radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, struct radv_ioaccel_winsys *ws);
+
+void radv_ioaccel_cs_init_functions(struct radv_ioaccel_winsys *ws);
+
+#endif /* RADV_IOACCEL_WINSYS_H */

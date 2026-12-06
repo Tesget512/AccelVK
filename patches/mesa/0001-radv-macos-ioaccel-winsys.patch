@@ -1,0 +1,533 @@
+diff --git a/meson.build b/meson.build
+index f254dfd..0ec5dfe 100644
+--- a/meson.build
++++ b/meson.build
+@@ -789,7 +789,7 @@ _libdrm_checks = {
+   },
+   'amdgpu': {
+     'version': '2.4.133',
+-    'enabled': (with_amd_vk and not with_platform_windows) or with_gallium_radeonsi,
++    'enabled': (with_amd_vk and not with_platform_windows and host_machine.system() != 'darwin') or with_gallium_radeonsi,
+   },
+ }
+ 
+diff --git a/src/amd/addrlib/meson.build b/src/amd/addrlib/meson.build
+index 35ac568..14656da 100644
+--- a/src/amd/addrlib/meson.build
++++ b/src/amd/addrlib/meson.build
+@@ -50,6 +50,9 @@ files_addrlib = files(
+ 
+ # Skip the addrlib definition of ADDR_FASTCALL so as not to use regparm.
+ cpp_args_addrlib = ['-DADDR_FASTCALL=']
++if host_machine.system() == 'darwin'
++  cpp_args_addrlib += '-DHAVE_TSERVER'
++endif
+ 
+ # The SIMD path in addrlib only supports x86 and Aarch64 (NEON).
+ if host_machine.cpu_family() in ['x86', 'x86_64', 'aarch64']
+diff --git a/src/amd/common/ac_debug.c b/src/amd/common/ac_debug.c
+index 722b8e2..87905dc 100644
+--- a/src/amd/common/ac_debug.c
++++ b/src/amd/common/ac_debug.c
+@@ -109,7 +109,7 @@ bool ac_register_exists(enum amd_gfx_level gfx_level, enum radeon_family family,
+ bool ac_vm_fault_occurred(enum amd_gfx_level gfx_level, uint64_t *old_dmesg_timestamp,
+                          uint64_t *out_addr)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+    return false;
+ #else
+    char line[2000];
+@@ -216,7 +216,7 @@ ac_get_umr_waves(const struct radeon_info *info, enum amd_ip_type ring)
+    if (ring != AMD_IP_GFX)
+       return NULL;
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    char *data;
+    size_t size;
+    FILE *f = open_memstream(&data, &size);
+@@ -304,7 +304,7 @@ unsigned ac_get_wave_info(enum amd_gfx_level gfx_level, const struct radeon_info
+                           const char *wave_dump,
+                           struct ac_wave_info waves[AC_MAX_WAVES_PER_CHIP])
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+    return 0;
+ #else
+    char *dump = NULL;
+diff --git a/src/amd/common/ac_drm_fourcc.h b/src/amd/common/ac_drm_fourcc.h
+index 9478f48..ddd505e 100644
+--- a/src/amd/common/ac_drm_fourcc.h
++++ b/src/amd/common/ac_drm_fourcc.h
+@@ -7,7 +7,7 @@
+ #ifndef AC_DRM_FOURCC_H
+ #define AC_DRM_FOURCC_H
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+ #include <stdint.h>
+ typedef uint64_t __u64;
+ #define DRM_FORMAT_MOD_VENDOR_NONE    0
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index d10712c..8759e4a 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -31,7 +31,11 @@
+ #define ASICREV_IS_MI200(r)      ASICREV_IS(r, MI200)
+ #define ASICREV_IS_GFX940(r)     ASICREV_IS(r, GFX940)
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
++#ifdef __APPLE__
++#include <errno.h>
++#include <unistd.h>
++#endif
+ static int drmGetCap(int fd, uint64_t capability, uint64_t *value)
+ {
+    return -EINVAL;
+@@ -43,10 +47,12 @@ static int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+    return -ENODEV;
+ }
++#ifdef _WIN32
+ static intptr_t readlink(const char *path, char *buf, size_t bufsiz)
+ {
+    return -1;
+ }
++#endif
+ static char *
+ drmGetFormatModifierName(uint64_t modifier)
+ {
+diff --git a/src/amd/common/ac_linux_drm.h b/src/amd/common/ac_linux_drm.h
+index 80f0d42..008980e 100644
+--- a/src/amd/common/ac_linux_drm.h
++++ b/src/amd/common/ac_linux_drm.h
+@@ -9,7 +9,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__APPLE__)
+ #include "drm-uapi/amdgpu_drm.h"
+ #include "amdgpu.h"
+ #else
+@@ -319,14 +319,14 @@ struct drm_amdgpu_userq_wait;
+ struct amdgpu_va;
+ typedef struct amdgpu_va *amdgpu_va_handle;
+ 
+-#endif /* !defined(_WIN32) */
++#endif /* !defined(_WIN32) && !defined(__APPLE__) */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+-/* All functions are static inline stubs on Windows. */
+-#ifdef _WIN32
++/* All functions are static inline stubs on Windows and macOS. */
++#if defined(_WIN32) || defined(__APPLE__)
+ #define __U_STUB__
+ #endif
+ #include "util/u_stub.h"
+@@ -337,7 +337,7 @@ struct util_sync_provider;
+ struct radeon_info;
+ 
+ typedef union ac_drm_bo {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+    void *abo;
+ #else
+    amdgpu_bo_handle abo;
+diff --git a/src/amd/common/ac_surface.c b/src/amd/common/ac_surface.c
+index 092b52e..69072c1 100644
+--- a/src/amd/common/ac_surface.c
++++ b/src/amd/common/ac_surface.c
+@@ -23,7 +23,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+ #define AMDGPU_TILING_ARRAY_MODE_SHIFT			0
+ #define AMDGPU_TILING_ARRAY_MODE_MASK			0xf
+ #define AMDGPU_TILING_PIPE_CONFIG_SHIFT			4
+diff --git a/src/amd/common/meson.build b/src/amd/common/meson.build
+index 07782b0..913929d 100644
+--- a/src/amd/common/meson.build
++++ b/src/amd/common/meson.build
+@@ -204,7 +204,7 @@ if with_gfx_compute
+   )
+ endif
+ 
+-if not with_platform_windows
++if not with_platform_windows and host_machine.system() != 'darwin'
+   amd_common_files += files(
+     'ac_linux_drm.c',
+   )
+@@ -212,6 +212,9 @@ endif
+ 
+ link_with = [ libamdgpu_addrlib ]
+ c_args = ['-DADDR_FASTCALL=']
++if host_machine.system() == 'darwin'
++  c_args += ['-DHAVE_TSERVER']
++endif
+ if with_amdgpu_virtio
+   c_args += ['-DHAVE_AMDGPU_VIRTIO', '-DENABLE_DRM_AMDGPU']
+   amd_common_files += files(
+diff --git a/src/amd/meson.build b/src/amd/meson.build
+index bc59e7a..53d5346 100644
+--- a/src/amd/meson.build
++++ b/src/amd/meson.build
+@@ -7,7 +7,7 @@ if with_tools.contains('drm-shim')
+   subdir('drm-shim')
+ endif
+ 
+-with_amd_rdp = with_amd_vk and amd_options.contains('rdp') and not with_platform_windows
++with_amd_rdp = with_amd_vk and amd_options.contains('rdp') and not with_platform_windows and host_machine.system() != 'darwin'
+ if with_amd_rdp
+   # DevDriver Meson subproject for RDP integration - it has to come before 'common'
+   dep_devdriver = dependency(
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index 12690a2..aad2e0f 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -220,7 +220,7 @@ libradv_files = files(
+   'radv_wsi.h',
+ )
+ 
+-if not with_platform_windows
++if not with_platform_windows and host_machine.system() != 'darwin'
+   libradv_files += files(
+     'winsys/amdgpu/radv_amdgpu_bo.c',
+     'winsys/amdgpu/radv_amdgpu_bo.h',
+@@ -230,6 +230,13 @@ if not with_platform_windows
+     'winsys/amdgpu/radv_amdgpu_winsys.h',
+     'winsys/amdgpu/radv_amdgpu_winsys_public.h',
+   )
++elif host_machine.system() == 'darwin'
++  libradv_files += files(
++    'winsys/ioaccel/radv_ioaccel_winsys.c',
++    'winsys/ioaccel/radv_ioaccel_winsys.h',
++    'winsys/ioaccel/radv_ioaccel_sync.c',
++    'winsys/ioaccel/radv_ioaccel_cs.c',
++  )
+ endif
+ 
+ radv_with_llvm_backend = amd_with_llvm and not with_mesa_ndebug
+@@ -248,8 +255,13 @@ subdir('bvh')
+ subdir('layers')
+ 
+ radv_deps = []
++radv_link_args = []
+ radv_flags = cc.get_supported_arguments(['-Wimplicit-fallthrough', '-Wshadow'])
+ radv_flags += '-DRADV_LLVM_BACKEND=@0@'.format(radv_with_llvm_backend.to_int())
++if host_machine.system() == 'darwin'
++  radv_flags += ['-fblocks']
++  radv_link_args += ['-framework', 'IOKit', '-framework', 'CoreFoundation', '-Wl,-undefined,dynamic_lookup']
++endif
+ 
+ if with_amdgpu_virtio
+   radv_flags += '-DHAVE_AMDGPU_VIRTIO'
+@@ -307,6 +319,7 @@ libvulkan_radeon = shared_library(
+   cpp_args : [radv_flags, cpp_msvc_compat_args],
+   link_args : [
+     ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args,
++    radv_link_args,
+   ],
+   link_depends : vulkan_icd_link_depends,
+   gnu_symbol_visibility : 'hidden',
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index 4105774..1b958f7 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -38,7 +38,9 @@
+ #include "vk_common_entrypoints.h"
+ #include "vk_pipeline_cache.h"
+ #include "vk_util.h"
+-#ifndef _WIN32
++#ifdef __APPLE__
++#include "winsys/ioaccel/radv_ioaccel_winsys.h"
++#elif !defined(_WIN32)
+ #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
+ #endif
+ #include "util/mesa-blake3.h"
+@@ -858,7 +860,7 @@ init_dispatch_tables(struct radv_device *device, struct radv_physical_device *pd
+    if (radv_bvh_dumping_enabled(instance) && radv_enable_rt(pdev))
+       add_entrypoints(&b, &rra_device_entrypoints, RADV_RRA_DISPATCH_TABLE);
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    if (instance->vk.trace_mode & VK_TRACE_MODE_RMV)
+       add_entrypoints(&b, &rmv_device_entrypoints, RADV_RMV_DISPATCH_TABLE);
+ #endif
+@@ -1373,7 +1375,7 @@ radv_device_init_compiler_info(struct radv_device *device)
+    device->compiler_info = info;
+ }
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+ static enum radv_amdgpu_cs_domain_mode
+ radv_get_cs_domain_mode(const struct radv_physical_device *pdev)
+ {
+@@ -1425,6 +1427,9 @@ radv_create_winsys(struct radv_device *device)
+ {
+ #ifdef _WIN32
+    return VK_ERROR_INCOMPATIBLE_DRIVER;
++#elif defined(__APPLE__)
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++   return radv_ioaccel_winsys_create(&pdev->info, &device->ws);
+ #else
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    drmDevicePtr drm_device;
+diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
+index f5a9aad..6a512c0 100644
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -397,7 +397,11 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+          fprintf(stderr, "radv: Failed to open log file: %s.\n", filename);
+    }
+ 
++#ifdef __APPLE__
++   instance->vk.physical_devices.enumerate = radv_ioaccel_enumerate_physical_devices;
++#else
+    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
++#endif
+    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
+ 
+    if (RADV_DEBUG(instance, STARTUP))
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 2128ce1..aeb01f4 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -34,8 +34,11 @@
+ #include "radv_video.h"
+ #include "radv_wsi.h"
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+ typedef void *drmDevicePtr;
++#ifdef __APPLE__
++#include "winsys/ioaccel/radv_ioaccel_winsys.h"
++#endif
+ #else
+ #include "drm-uapi/amdgpu_drm.h"
+ #include "util/os_drm.h"
+@@ -47,7 +50,7 @@ typedef void *drmDevicePtr;
+ #include <llvm-c/Target.h>
+ #endif
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+ #define RADV_SUPPORT_CALIBRATED_TIMESTAMPS 0
+ #else
+ #define RADV_SUPPORT_CALIBRATED_TIMESTAMPS 1
+@@ -910,7 +913,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
+       .EXT_pci_bus_info = true,
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+       .EXT_physical_device_drm = true,
+ #endif
+       .EXT_pipeline_creation_cache_control = true,
+@@ -2164,7 +2167,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+           */
+          pdev->info.family != CHIP_NAVI21 && pdev->info.family != CHIP_NAVI22 && pdev->info.family != CHIP_VANGOGH,
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+       /* VK_EXT_pci_bus_info */
+       .pciDomain = pdev->bus_info.domain,
+       .pciBus = pdev->bus_info.bus,
+@@ -2504,7 +2507,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+    p->identicalMemoryTypeRequirements = false;
+ 
+    /* VK_EXT_physical_device_drm */
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    if (pdev->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+       p->drmHasPrimary = true;
+       p->drmPrimaryMajor = (int64_t)major(pdev->primary_devid);
+@@ -2566,7 +2569,7 @@ radv_physical_device_destroy(struct vk_physical_device *vk_device)
+    if (pdev->wsi_syncobj_fd != -1)
+       close(pdev->wsi_syncobj_fd);
+    simple_mtx_destroy(&pdev->drm_device_mtx);
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    if (pdev->drm_device)
+       ac_drm_device_deinitialize(pdev->drm_device);
+ #endif
+@@ -2634,6 +2637,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ #else
+    VkResult result;
+    int fd = -1;
++#ifdef __APPLE__
++   (void)drm_device;
++   enum radv_drm_device_type drm_device_type = RADV_DRM_DEVICE_AMDGPU;
++#else
+    const char *path = drm_device->nodes[DRM_NODE_RENDER];
+    enum radv_drm_device_type drm_device_type;
+    drmVersionPtr version;
+@@ -2677,6 +2684,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ 
+    if (RADV_DEBUG(instance, STARTUP))
+       fprintf(stderr, "radv: info: Found device '%s'.\n", path);
++#endif /* __APPLE__ */
+ 
+    struct radv_physical_device *pdev =
+       vk_zalloc2(&instance->vk.alloc, NULL, sizeof(*pdev), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
+@@ -2706,8 +2714,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+ 
+    struct radeon_winsys_info winsys_info;
+ 
++#ifdef __APPLE__
++   (void)is_virtio;
++   result = radv_ioaccel_winsys_query_info(!RADV_DEBUG(instance, NO_CACHE_COMPAT), &winsys_info);
++#else
+    result =
+       radv_amdgpu_winsys_query_info(fd, is_virtio, !RADV_DEBUG(instance, NO_CACHE_COMPAT), &winsys_info);
++#endif
+    if (result != VK_SUCCESS) {
+       result = vk_errorf(instance, result, "failed to query GPU info");
+       goto fail;
+@@ -2738,6 +2751,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    pdev->sync_types[num_sync_types++] = NULL;
+    pdev->vk.supported_sync_types = pdev->sync_types;
+ 
++#ifndef __APPLE__
+    if (instance->vk.enabled_extensions.KHR_display) {
+       pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
+       if (pdev->wsi_master_fd >= 0) {
+@@ -2756,6 +2770,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       if (fd != -1)
+          pdev->wsi_syncobj_fd = os_dupfd_cloexec(fd);
+    }
++#endif
+ 
+    /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
+    if (!radv_is_gpu_supported(&pdev->info)) {
+@@ -2898,6 +2913,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    radv_physical_device_get_supported_extensions(pdev, &pdev->vk.supported_extensions);
+    radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
+ 
++#ifndef __APPLE__
+    struct stat primary_stat = {0}, render_stat = {0};
+ 
+    pdev->available_nodes = drm_device->available_nodes;
+@@ -2918,6 +2934,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+       goto fail;
+    }
+    pdev->render_devid = render_stat.st_rdev;
++#endif
+ 
+    if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
+       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
+@@ -2991,7 +3008,7 @@ fail_fd:
+ VkResult
+ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
+ {
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    bool supported_device = false;
+ 
+    if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
+@@ -3014,6 +3031,22 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+ #endif
+ }
+ 
++#ifdef __APPLE__
++VkResult
++radv_ioaccel_enumerate_physical_devices(struct vk_instance *vk_instance)
++{
++   struct radv_physical_device *pdev = NULL;
++   VkResult result = radv_physical_device_try_create((struct radv_instance *)vk_instance, NULL, &pdev);
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++      return VK_SUCCESS;
++   if (result != VK_SUCCESS)
++      return result;
++
++   list_addtail(&pdev->vk.link, &vk_instance->physical_devices.list);
++   return VK_SUCCESS;
++}
++#endif
++
+ static VkQueueFlags
+ radv_queue_family_protected_flag(const struct radv_physical_device *pdev, enum radv_queue_family qf)
+ {
+@@ -3237,7 +3270,7 @@ radv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, ui
+    }
+ }
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+ struct radeon_winsys_heap_info {
+    uint64_t allocated_vram;
+    uint64_t vram_usage;
+diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
+index fbf31ce..9d6d83a 100644
+--- a/src/amd/vulkan/radv_physical_device.h
++++ b/src/amd/vulkan/radv_physical_device.h
+@@ -29,7 +29,7 @@
+ #include "vk_sync.h"
+ #include "vk_sync_timeline.h"
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+ #include <xf86drm.h>
+ #endif
+ 
+@@ -159,7 +159,7 @@ struct radv_physical_device {
+    /* Bitmask of memory types that are device coherent. */
+    uint32_t memory_types_device_coherent;
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    int available_nodes;
+    drmPciBusInfo bus_info;
+ 
+@@ -281,6 +281,9 @@ bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
+ 
+ VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,
+                                     struct vk_physical_device **out);
++#ifdef __APPLE__
++VkResult radv_ioaccel_enumerate_physical_devices(struct vk_instance *vk_instance);
++#endif
+ 
+ void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
+ 
+diff --git a/src/amd/vulkan/tools/radv_debug_hang.c b/src/amd/vulkan/tools/radv_debug_hang.c
+index f3c3446..38d2178 100644
+--- a/src/amd/vulkan/tools/radv_debug_hang.c
++++ b/src/amd/vulkan/tools/radv_debug_hang.c
+@@ -776,7 +776,7 @@ radv_dump_device_name(const struct radv_device *device, FILE *f)
+ static void
+ radv_dump_umr_ring(const struct radv_queue *queue, FILE *f)
+ {
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    const struct radv_device *device = radv_queue_device(queue);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    const enum amd_ip_type ring = radv_queue_ring(queue);
+diff --git a/src/amd/vulkan/tools/radv_rmv.c b/src/amd/vulkan/tools/radv_rmv.c
+index e5d5125..7c2cfc3 100644
+--- a/src/amd/vulkan/tools/radv_rmv.c
++++ b/src/amd/vulkan/tools/radv_rmv.c
+@@ -68,7 +68,7 @@ trace_event_id(const char *event_name)
+ static void
+ open_trace_pipe(uint32_t cpu_index, int *dst_fd)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+    *dst_fd = -1;
+ #else
+    char filename[2048];
+@@ -274,7 +274,7 @@ close_pipe_fds(struct radv_device *device)
+ void
+ radv_memory_trace_init(struct radv_device *device)
+ {
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    DIR *dir = opendir(RADV_FTRACE_INSTANCE_PATH);
+    if (!dir) {
+       fprintf(stderr,

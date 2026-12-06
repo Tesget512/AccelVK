@@ -1,0 +1,18 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer OutBuf {
+    uint64_t max_val;
+    uint64_t lane_vals[64];
+};
+
+void main() {
+    uint gid32 = gl_GlobalInvocationID.x;
+    uint64_t gid = uint64_t(gid32);
+    uint64_t v = ((0xCAFE0000UL | gid) << 32) | (0xBEEF0000UL | gid);
+    lane_vals[gid32] = v;
+    atomicMax(max_val, v);
+}
