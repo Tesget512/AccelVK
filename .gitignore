@@ -1,0 +1,34 @@
+# Build artifacts
+build/
+out/
+dist/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.bc
+*.ll
+*.s
+
+# Temporary reverse-engineering dumps & scratch files
+tmp/
+scratch/
+dumps/
+*.asm
+*.disasm
+*.dump
+*.bin
+*.kextcache
+*.macho
+
+# Editor & OS metadata
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+compile_commands.json
+.cache/
