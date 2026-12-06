@@ -19,6 +19,7 @@
 #include "ac_gpu_info.h"
 #include "radv_radeon_winsys.h"
 #include "util/list.h"
+#include "util/vma.h"
 #include "vk_sync.h"
 
 /* Public winsys info structure expected by radv_physical_device.c */
@@ -183,6 +184,9 @@ struct radv_ioaccel_bo {
    uint32_t rsrc_id;
    uint64_t alloc_size;
    bool is_vram;
+   bool uses_vma_heap;
+   uint64_t vma_addr;
+   uint64_t vma_size;
    struct list_head global_link;
 };
 
@@ -199,7 +203,11 @@ struct radv_ioaccel_winsys {
    uint32_t bo_count;
 
    pthread_mutex_t va_mtx;
-   uint64_t next_aligned_va;
+   struct util_vma_heap aligned_va_heap;
+
+   pthread_mutex_t global_inflight_mtx;
+   pthread_cond_t global_inflight_cond;
+   uint64_t global_inflight_count;
 };
 
 struct radv_ioaccel_ctx {

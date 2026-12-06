@@ -298,19 +298,12 @@ static void
 radv_ioaccel_cs_execute_ib(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo,
                            const uint64_t va, const uint32_t cdw, const bool predicate)
 {
-   (void)predicate;
    struct radv_ioaccel_cs *cs = radv_ioaccel_cs(_cs);
-   struct radv_ioaccel_bo *bo = radv_ioaccel_bo(_bo);
+   const uint64_t target_va = _bo ? _bo->va : va;
+   if (cs->status != VK_SUCCESS)
+      return;
 
-   /* Emit PKT3_INDIRECT_BUFFER directly in current IB (same as GFX/Compute IB2) */
-   uint64_t target_va = va ? va : bo->base.va;
-   if (cs->base.cdw + 4 > cs->base.max_dw)
-      radv_ioaccel_cs_grow(_cs, 4);
-
-   cs->base.buf[cs->base.cdw++] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
-   cs->base.buf[cs->base.cdw++] = (uint32_t)target_va;
-   cs->base.buf[cs->base.cdw++] = (uint32_t)(target_va >> 32);
-   cs->base.buf[cs->base.cdw++] = S_3F3_VALID(1) | cdw;
+   ac_emit_cp_indirect_buffer(&cs->base, target_va, cdw, 0, predicate);
 }
 
 static void
@@ -418,7 +411,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
          }
          rsrc_ids[idx] = bo->rsrc_id;
          rsrc_sizes[idx] = bo->alloc_size;
-         rsrc_flags[idx] = is_ib ? 0x0u : 0x1u;
+         rsrc_flags[idx] = is_ib ? 0x0u : 0x09u;
          idx++;
       }
       rsrc_count = idx;
@@ -588,6 +581,10 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       memcpy(payload->signal_states, cpu_sig_states, cpu_sig_count * sizeof(*payload->signal_states));
    }
 
+   pthread_mutex_lock(&ws->global_inflight_mtx);
+   ws->global_inflight_count++;
+   pthread_mutex_unlock(&ws->global_inflight_mtx);
+
    pthread_mutex_lock(&ctx->inflight_mtx);
    ctx->inflight_count[ip]++;
    pthread_mutex_unlock(&ctx->inflight_mtx);
@@ -614,9 +611,10 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       free(payload->signal_states);
 
       struct radv_ioaccel_ctx *c = payload->ctx;
+      struct radv_ioaccel_winsys *cws = c->ws;
       enum amd_ip_type cip = payload->ip;
-      c->ws->api.shmem_del(c->ws->shared, payload->kcmd_id);
-      c->ws->api.shmem_del(c->ws->shared, payload->seg_id);
+      cws->api.shmem_del(cws->shared, payload->kcmd_id);
+      cws->api.shmem_del(cws->shared, payload->seg_id);
       free(payload);
 
       pthread_mutex_lock(&c->inflight_mtx);
@@ -625,6 +623,13 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       if (c->inflight_count[cip] == 0)
          pthread_cond_broadcast(&c->inflight_cond);
       pthread_mutex_unlock(&c->inflight_mtx);
+
+      pthread_mutex_lock(&cws->global_inflight_mtx);
+      if (cws->global_inflight_count > 0)
+         cws->global_inflight_count--;
+      if (cws->global_inflight_count == 0)
+         pthread_cond_broadcast(&cws->global_inflight_cond);
+      pthread_mutex_unlock(&cws->global_inflight_mtx);
    });
 
    radv_ioaccel_submit_args_t sub;
@@ -655,6 +660,13 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       if (ctx->inflight_count[ip] == 0)
          pthread_cond_broadcast(&ctx->inflight_cond);
       pthread_mutex_unlock(&ctx->inflight_mtx);
+
+      pthread_mutex_lock(&ws->global_inflight_mtx);
+      if (ws->global_inflight_count > 0)
+         ws->global_inflight_count--;
+      if (ws->global_inflight_count == 0)
+         pthread_cond_broadcast(&ws->global_inflight_cond);
+      pthread_mutex_unlock(&ws->global_inflight_mtx);
       return VK_ERROR_DEVICE_LOST;
    }
 

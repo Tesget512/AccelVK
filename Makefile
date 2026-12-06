@@ -9,10 +9,12 @@ GATE1_BIN := $(BUILD_DIR)/gate1_pm4_write_data
 GATE2_BIN := $(BUILD_DIR)/gate2_rdna2_compute
 GATE3A_BIN := $(BUILD_DIR)/gate3a_winsys_primitives
 GATE3B_BIN := $(BUILD_DIR)/gate3b_vk_compute_smoke
+GATE4A_BIN := $(BUILD_DIR)/gate4a_vk_triangle_offscreen
+GATE4B_BIN := $(BUILD_DIR)/gate4b_vk_window_triangle
 
 .PHONY: all radv clean
 
-all: $(GATE1_BIN) $(GATE2_BIN) $(GATE3A_BIN) $(GATE3B_BIN)
+all: $(GATE1_BIN) $(GATE2_BIN) $(GATE3A_BIN) $(GATE3B_BIN) $(GATE4A_BIN) $(GATE4B_BIN)
 
 radv:
 	./scripts/build_radv_macos.sh
@@ -28,6 +30,12 @@ $(GATE3A_BIN): probes/gate3a_winsys_primitives.c probes/ioaccel_common.h | $(BUI
 
 $(GATE3B_BIN): probes/gate3b_vk_compute_smoke.c probes/shaders/gate3b_write_u32_spv.h probes/shaders/gate3b_atomic_u64_spv.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ithird_party/mesa/include $< -o $@ $(LDFLAGS)
+
+$(GATE4A_BIN): probes/gate4a_vk_triangle_offscreen.c probes/shaders/gate4a_tri_vert_spv.h probes/shaders/gate4a_tri_frag_spv.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ithird_party/mesa/include $< -o $@ $(LDFLAGS)
+
+$(GATE4B_BIN): probes/gate4b_vk_window_triangle.m probes/shaders/gate4b_rot_tri_vert_spv.h probes/shaders/gate4a_tri_frag_spv.h | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc -isysroot $(SDKROOT) -Ithird_party/mesa/include $< -o $@ $(LDFLAGS) -framework Cocoa -framework QuartzCore
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)

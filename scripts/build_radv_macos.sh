@@ -26,9 +26,10 @@ else
     echo "[AccelVK] Mesa macOS patch already applied (skipping)."
 fi
 
-echo "[AccelVK] Syncing src/winsys_ioaccel -> third_party/mesa/src/amd/vulkan/winsys/ioaccel..."
-mkdir -p "${MESA_DIR}/src/amd/vulkan/winsys/ioaccel"
+echo "[AccelVK] Syncing src/winsys_ioaccel & src/wsi_macos into Mesa tree..."
+mkdir -p "${MESA_DIR}/src/amd/vulkan/winsys/ioaccel" "${MESA_DIR}/src/amd/vulkan/wsi_macos"
 cp "${ROOT_DIR}"/src/winsys_ioaccel/* "${MESA_DIR}/src/amd/vulkan/winsys/ioaccel/"
+cp "${ROOT_DIR}"/src/wsi_macos/* "${MESA_DIR}/src/amd/vulkan/wsi_macos/"
 
 if [ ! -f "${BUILD_DIR}/build.ninja" ]; then
     echo "[AccelVK] Configuring headless Mesa RADV + ACO via Meson..."
