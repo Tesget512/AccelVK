@@ -331,7 +331,7 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
 
    ac_fill_memory_info(info, &dev_info, &meminfo);
 
-   info->has_timeline_syncobj = false; /* Mesa emulates timeline on top of radv_ioaccel_sync_type */
+   info->has_timeline_syncobj = true;  /* Mesa vk_sync_timeline emulates timeline on top of radv_ioaccel_sync_type */
    info->has_vm_always_valid = true;   /* All live BOs are always included in IOAccelResourceGroup lists */
 
    ac_fill_hw_info(info, &dev_info);
