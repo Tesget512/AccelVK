@@ -37,4 +37,4 @@
    export all_proxy=socks5://127.0.0.1:7890
    ```
 3. **临时文件隔离**：所有逆向提取的临时 Mach-O 镜像、反汇编中间产物与脚本必须放在仓库外临时目录或被 `.gitignore` 忽略的路径中，绝不提交进 Git 仓库。
-4. **审阅源码包输出**：每次完成任务并完成本地 Git 提交后，自动执行 `git archive --prefix=AccelVK/ -o build/AccelVK-src.zip HEAD` 生成仅含入库源码的精简包（放在 `build/` 下，严禁打包 `build/` 或 `third_party/`），并在最终回复中提供该包链接便于逐行审阅。
+4. **审阅源码与证据包输出**：每次完成任务并完成本地 Git 提交后，自动以 `git archive --prefix=AccelVK/ -o build/AccelVK-src.zip HEAD` 为基础生成审阅包（放在 `build/` 下，严禁打包编译产物 `build/` 整体或 `third_party/`），并将本轮任务相关的**关键日志文件（如 `vkd3d`/`radv`/运行日志及 `.gpuRestart` 故障报告）与有用视觉证据（全分辨率代表截图 `.png`、实测录屏 `.mov`）**一并整合进压缩包内的 `AccelVK/review_evidence/` 目录中（注意控制整包体积在 10 MB 以内便于下载审阅，原始证据不污染 Git 历史），在最终回复中提供该包链接。
