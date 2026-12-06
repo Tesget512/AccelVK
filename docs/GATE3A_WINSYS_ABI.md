@@ -24,13 +24,14 @@
 | `+0x090` | `uint32_t` | `2` | `max_sa_per_se`（每 SE 的 Shader Array 数 = 2） |
 | `+0x094` | `uint32_t` | `40` | `num_cu`（活跃 CU 总数 = 40，与 RX 6750 GRE 12GB 完全吻合） |
 | `+0x098` | `uint32_t` | `0x000000ff` | 活跃 RB 位掩码（8 RB 全开） |
+| `+0x0a0` | `uint32_t` | `0x00000344` | **GFX10.3 `GB_ADDR_CONFIG` 真实硬件值**（16 pipes / 256 B interleave / `MAX_COMPRESSED_FRAGS=2` / 8 packers；Gate 5C-1 校准） |
 | `+0x0c0` | `uint64_t` | `10000` | `refClkFreq`（100 MHz，单位 10 kHz） |
 | `+0x0c8` | `uint64_t` | `272500` | `sysClkFreq`（`max_gpu_freq_mhz` ≈ 2725 MHz） |
 | `+0x0d0` | `uint64_t` | `100000` | `memClkFreq`（1000 MHz） |
 | `+0x0d8` | `uint64_t` | `10000` | `cgRefClkFreq`（100 MHz） |
 | `+0x0e8` | `uint32_t` | `6` | 显存通道数（6 × 32-bit） |
 | `+0x0ec` | `uint32_t` | `192` | `vram_bit_width`（192-bit GDDR6 显存位宽） |
-| `+0x120` | `uint32_t` | `0x2a00126a` | `gb_addr_config` 硬件寄存器值 |
+| `+0x120` | `uint32_t` | `0x2a00126a` | 辅助内存/配置字段（非 GFX10 `GB_ADDR_CONFIG`） |
 | `GetConfig64` | `uint64_t` | `12770627584` (12179 MiB) | `vram_size`（约 12 GB）；`u64[3] = 12868124672` (12272 MiB) |
 
 ### 1.2 客户端固定 GPU VA 指定（`gpu_va_hint`）实证

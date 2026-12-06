@@ -755,7 +755,7 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; i++)
-      wait_stages[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      wait_stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
    VkResult overall = VK_SUCCESS;
 
@@ -771,7 +771,8 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 
       struct radv_macos_swapchain_image *img = &sc->images[img_idx];
 
-      /* 1. Submit pre-recorded GPU copy waiting on the app's render-finished semaphores */
+      /* 1. Reset fence unconditionally and submit pre-recorded GPU copy waiting on all render-finished semaphores */
+      disp->ResetFences(vk_dev, 1, &img->copy_fence);
       VkSubmitInfo si = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
          .waitSemaphoreCount = (s == 0) ? pPresentInfo->waitSemaphoreCount : 0,
@@ -783,8 +784,7 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       VkResult res = disp->QueueSubmit(_queue, 1, &si, img->copy_fence);
       if (res == VK_SUCCESS)
          res = disp->WaitForFences(vk_dev, 1, &img->copy_fence, VK_TRUE, RADV_MACOS_WSI_FENCE_TIMEOUT_NS);
-      if (res == VK_SUCCESS)
-         disp->ResetFences(vk_dev, 1, &img->copy_fence);
+      disp->ResetFences(vk_dev, 1, &img->copy_fence);
 
       if (res != VK_SUCCESS) {
          fprintf(stderr, "radv-wsi-macos: present copy submit/wait failed: VkResult=%d\n", (int)res);

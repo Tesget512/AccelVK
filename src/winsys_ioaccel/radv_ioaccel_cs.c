@@ -379,6 +379,7 @@ struct submit_completion_payload {
    uint32_t seg_id;
    uint32_t signal_count;
    struct radv_ioaccel_sync_state **signal_states;
+   uint64_t *signal_gens;
 };
 
 static VkResult
@@ -386,7 +387,8 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
                 const struct submit_ib_desc *ibs, uint32_t ib_count,
                 uint32_t wait_ev_count, const radv_ioaccel_mtlevent_t *wait_evs, const uint64_t *wait_vals,
                 uint32_t sig_ev_count, const radv_ioaccel_mtlevent_t *sig_evs, const uint64_t *sig_vals,
-                uint32_t cpu_sig_count, struct radv_ioaccel_sync_state **cpu_sig_states)
+                uint32_t cpu_sig_count, struct radv_ioaccel_sync_state **cpu_sig_states,
+                const uint64_t *cpu_sig_gens)
 {
    struct radv_ioaccel_winsys *ws = ctx->ws;
 
@@ -590,7 +592,9 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    payload->signal_count = cpu_sig_count;
    if (cpu_sig_count > 0) {
       payload->signal_states = malloc(cpu_sig_count * sizeof(*payload->signal_states));
+      payload->signal_gens = malloc(cpu_sig_count * sizeof(*payload->signal_gens));
       memcpy(payload->signal_states, cpu_sig_states, cpu_sig_count * sizeof(*payload->signal_states));
+      memcpy(payload->signal_gens, cpu_sig_gens, cpu_sig_count * sizeof(*payload->signal_gens));
    }
 
    pthread_mutex_lock(&ws->global_inflight_mtx);
@@ -617,10 +621,11 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       atomic_thread_fence(memory_order_seq_cst);
 
       for (uint32_t i = 0; i < payload->signal_count; i++) {
-         radv_ioaccel_sync_state_signal_cpu(payload->signal_states[i]);
+         radv_ioaccel_sync_state_signal_gpu_complete(payload->signal_states[i], payload->signal_gens[i]);
          radv_ioaccel_sync_state_unref(payload->signal_states[i]);
       }
       free(payload->signal_states);
+      free(payload->signal_gens);
 
       struct radv_ioaccel_ctx *c = payload->ctx;
       struct radv_ioaccel_winsys *cws = c->ws;
@@ -669,6 +674,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       for (uint32_t i = 0; i < payload->signal_count; i++)
          radv_ioaccel_sync_state_unref(payload->signal_states[i]);
       free(payload->signal_states);
+      free(payload->signal_gens);
       free(payload);
 
       pthread_mutex_lock(&ctx->inflight_mtx);
@@ -720,7 +726,8 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_sec += 5;
             pthread_mutex_lock(&st->mtx);
-            while (!st->signaled) {
+            uint64_t wait_gen = st->gen;
+            while (!st->signaled && st->gen == wait_gen) {
                if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)
                   break;
             }
@@ -740,7 +747,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       return VK_SUCCESS;
    }
 
-   /* Prepare GPU Wait Events for unsignaled waits that already have a GPU MTLEvent */
+   /* Prepare GPU Wait Events for unsignaled waits that have a live pending GPU MTLEvent */
    radv_ioaccel_mtlevent_t *wait_evs = NULL;
    uint64_t *wait_vals = NULL;
    uint32_t wait_ev_count = 0;
@@ -752,7 +759,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
          if (!st)
             continue;
          pthread_mutex_lock(&st->mtx);
-         if (!st->signaled && st->has_ev && st->ev_val > 0) {
+         if (!st->signaled && st->has_ev && st->ev_pending && st->ev_val > 0) {
             wait_evs[wait_ev_count] = st->ev;
             wait_vals[wait_ev_count] = st->ev_val;
             wait_ev_count++;
@@ -762,30 +769,41 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       }
    }
 
-   /* Prepare GPU Signal Events + CPU completion state refs */
+   /* Prepare GPU Signal Events + generation-tagged CPU completion state refs */
    radv_ioaccel_mtlevent_t *sig_evs = NULL;
    uint64_t *sig_vals = NULL;
    uint32_t sig_ev_count = 0;
    struct radv_ioaccel_sync_state **cpu_sig_states = NULL;
+   uint64_t *cpu_sig_gens = NULL;
    uint32_t cpu_sig_count = 0;
 
    if (signal_count > 0) {
       sig_evs = calloc(signal_count, sizeof(*sig_evs));
       sig_vals = calloc(signal_count, sizeof(*sig_vals));
       cpu_sig_states = calloc(signal_count, sizeof(*cpu_sig_states));
+      cpu_sig_gens = calloc(signal_count, sizeof(*cpu_sig_gens));
       for (uint32_t i = 0; i < signal_count; i++) {
          struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(signals[i].sync);
          if (!st)
             continue;
-         if (radv_ioaccel_sync_state_ensure_event(st, ws)) {
-            pthread_mutex_lock(&st->mtx);
+         radv_ioaccel_sync_state_ensure_event(st, ws);
+         pthread_mutex_lock(&st->mtx);
+         st->gen++;
+         uint64_t target_gen = st->gen;
+         st->signaled = false;
+         if (st->has_ev) {
             st->ev_val++;
+            st->ev_pending = true;
             sig_evs[sig_ev_count] = st->ev;
             sig_vals[sig_ev_count] = st->ev_val;
             sig_ev_count++;
-            pthread_mutex_unlock(&st->mtx);
+         } else {
+            st->ev_pending = false;
          }
-         cpu_sig_states[cpu_sig_count++] = st; /* transfers ref to last chunk */
+         pthread_mutex_unlock(&st->mtx);
+         cpu_sig_states[cpu_sig_count] = st; /* transfers ref to last chunk */
+         cpu_sig_gens[cpu_sig_count] = target_gen;
+         cpu_sig_count++;
       }
    }
 
@@ -803,7 +821,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       res = submit_ib_chunk(ctx, ip, ibs + off, cnt,
                             is_first ? wait_ev_count : 0, wait_evs, wait_vals,
                             is_last ? sig_ev_count : 0, sig_evs, sig_vals,
-                            is_last ? cpu_sig_count : 0, cpu_sig_states);
+                            is_last ? cpu_sig_count : 0, cpu_sig_states, cpu_sig_gens);
       if (res != VK_SUCCESS) {
          if (!is_last) {
             for (uint32_t i = 0; i < cpu_sig_count; i++)
@@ -819,6 +837,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    free(sig_evs);
    free(sig_vals);
    free(cpu_sig_states);
+   free(cpu_sig_gens);
    free(ibs);
    return res;
 }

@@ -202,12 +202,12 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    memcpy(&max_se, raw + 0x088, sizeof(max_se));
    memcpy(&max_sa_per_se, raw + 0x090, sizeof(max_sa_per_se));
    memcpy(&rb_mask, raw + 0x098, sizeof(rb_mask));
+   memcpy(&gb_addr_cfg, raw + 0x0a0, sizeof(gb_addr_cfg));
    memcpy(&ref_clk_10khz, raw + 0x0c0, sizeof(ref_clk_10khz));
    memcpy(&sys_clk_10khz, raw + 0x0c8, sizeof(sys_clk_10khz));
    memcpy(&mem_clk_10khz, raw + 0x0d0, sizeof(mem_clk_10khz));
    memcpy(&mem_channels, raw + 0x0e8, sizeof(mem_channels));
    memcpy(&vram_bit_width, raw + 0x0ec, sizeof(vram_bit_width));
-   memcpy(&gb_addr_cfg, raw + 0x120, sizeof(gb_addr_cfg));
 
    if (max_se == 0 || max_se > 4)
       max_se = 2;
@@ -338,16 +338,19 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
 
    struct amdgpu_gpu_info amdinfo;
    memset(&amdinfo, 0, sizeof(amdinfo));
-   /* Validate GB_ADDR_CONFIG_GFX10 (bits[5:3] PIPE_INTERLEAVE_SIZE must be 0 = 256B).
-    * If sel 0x100 +0x120 reports a non-GFX10 layout, derive exact GFX10 GB_ADDR_CONFIG
-    * from the queried SE/SA/RB topology.
+   /* Validate GFX10+ GB_ADDR_CONFIG queried from sel 0x100 +0x0a0
+    * (e.g. Navi 22 RX 6750 GRE reports 0x00000344: 16 pipes, 256B interleave,
+    * max_compressed_frags=2, 8 packers). Fall back to topology synthesis only if
+    * the kernel field is absent or outside valid GFX10 AddrLib invariants.
     */
-   if (((gb_addr_cfg >> 3) & 0x7u) != 0 || (gb_addr_cfg & 0x7u) > 6 || (gb_addr_cfg >> 11) != 0) {
+   if (gb_addr_cfg == 0 || ((gb_addr_cfg >> 3) & 0x7u) != 0 || (gb_addr_cfg & 0x7u) > 6 ||
+       (gb_addr_cfg >> 11) != 0) {
       uint32_t num_sa = max_se * max_sa_per_se;
       uint32_t num_sa_log2 = util_logbase2(MAX2(num_sa, 1u));
       uint32_t num_pkrs_log2 = num_sa_log2 + 1u;
-      uint32_t num_pipes_log2 = MAX2(num_pkrs_log2, util_logbase2(MAX2((uint32_t)num_rb, 1u)));
-      gb_addr_cfg = (num_pipes_log2 & 0x7u) | (0u << 3) | (3u << 6) | ((num_pkrs_log2 & 0x7u) << 8);
+      uint32_t num_pipes = util_next_power_of_two(MAX2(dev_info.num_tcc_blocks, (uint32_t)num_rb));
+      uint32_t num_pipes_log2 = MAX2(num_pkrs_log2, util_logbase2(MAX2(num_pipes, 1u)));
+      gb_addr_cfg = (num_pipes_log2 & 0x7u) | (0u << 3) | (1u << 6) | ((num_pkrs_log2 & 0x7u) << 8);
    }
    amdinfo.gb_addr_cfg = gb_addr_cfg;
    ac_fill_tiling_info(info, &amdinfo);

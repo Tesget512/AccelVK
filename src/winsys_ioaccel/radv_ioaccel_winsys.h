@@ -235,10 +235,12 @@ struct radv_ioaccel_sync_state {
    pthread_mutex_t mtx;
    pthread_cond_t cond;
    bool signaled;
+   uint64_t gen;
 
    struct radv_ioaccel_winsys *ws;
    radv_ioaccel_mtlevent_t ev;
    bool has_ev;
+   bool ev_pending;
    uint64_t ev_val;
 };
 
@@ -274,6 +276,7 @@ extern const struct vk_sync_type radv_ioaccel_sync_type;
 struct radv_ioaccel_sync_state *radv_ioaccel_sync_get_state_ref(struct vk_sync *sync);
 void radv_ioaccel_sync_state_unref(struct radv_ioaccel_sync_state *st);
 void radv_ioaccel_sync_state_signal_cpu(struct radv_ioaccel_sync_state *st);
+void radv_ioaccel_sync_state_signal_gpu_complete(struct radv_ioaccel_sync_state *st, uint64_t target_gen);
 bool radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, struct radv_ioaccel_winsys *ws);
 
 void radv_ioaccel_cs_init_functions(struct radv_ioaccel_winsys *ws);

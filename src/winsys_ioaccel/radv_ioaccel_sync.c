@@ -59,8 +59,22 @@ void
 radv_ioaccel_sync_state_signal_cpu(struct radv_ioaccel_sync_state *st)
 {
    pthread_mutex_lock(&st->mtx);
+   st->gen++;
    st->signaled = true;
+   st->ev_pending = false;
    pthread_cond_broadcast(&st->cond);
+   pthread_mutex_unlock(&st->mtx);
+}
+
+void
+radv_ioaccel_sync_state_signal_gpu_complete(struct radv_ioaccel_sync_state *st, uint64_t target_gen)
+{
+   pthread_mutex_lock(&st->mtx);
+   if (st->gen == target_gen) {
+      st->signaled = true;
+      st->ev_pending = false;
+      pthread_cond_broadcast(&st->cond);
+   }
    pthread_mutex_unlock(&st->mtx);
 }
 
@@ -113,7 +127,9 @@ radv_ioaccel_sync_reset(struct vk_device *device, struct vk_sync *base)
    (void)device;
    struct radv_ioaccel_sync *s = container_of(base, struct radv_ioaccel_sync, base);
    pthread_mutex_lock(&s->state->mtx);
+   s->state->gen++;
    s->state->signaled = false;
+   s->state->ev_pending = false;
    pthread_mutex_unlock(&s->state->mtx);
    return VK_SUCCESS;
 }
