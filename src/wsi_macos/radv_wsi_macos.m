@@ -1,9 +1,10 @@
 /*
  * AccelVK Clean-Room macOS WSI (VK_KHR_surface + VK_EXT_metal_surface + VK_KHR_swapchain)
  *
- * Uses IOSurface + QuartzCore (CALayer.contents) ONLY — ZERO Metal.framework dependency,
- * zero MTLCommandQueue / MTLBlitCommandEncoder. All 3D rendering and image-to-buffer
- * blits execute 100% on Mesa RADV + ACO over IOAccelerator.
+ * Uses zero-copy GPU-direct IOSurface (imported via IOAccelResourceCreate) + QuartzCore
+ * (isolated plain CALayer sublayer) ONLY — ZERO Metal.framework dependency, zero
+ * MTLCommandQueue / MTLBlitCommandEncoder, zero CPU readback / unpack / memcpy.
+ * All 3D rendering and format-converting blits execute 100% on Mesa RADV + ACO over IOAccelerator.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -15,6 +16,7 @@
 #import <QuartzCore/CATransaction.h>
 #import <dispatch/dispatch.h>
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -25,11 +27,13 @@
 #include <unistd.h>
 
 #include "radv_device.h"
+#include "radv_device_memory.h"
 #include "radv_entrypoints.h"
 #include "radv_image.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_queue.h"
+#include "winsys/ioaccel/radv_ioaccel_winsys.h"
 
 #include "util/u_math.h"
 #include "vk_fence.h"
@@ -39,8 +43,9 @@
 #include "vk_util.h"
 #include "vulkan/vk_icd.h"
 
-#define RADV_MACOS_WSI_MAX_IMAGES 8u
+#define RADV_MACOS_WSI_MAX_IMAGES     8u
 #define RADV_MACOS_WSI_IOSURFACE_POOL 6u
+#define RADV_MACOS_WSI_PRESENT_Q_CAP  16u
 #define RADV_MACOS_WSI_FENCE_TIMEOUT_NS (5ULL * 1000000000ULL)
 
 struct radv_macos_surface {
@@ -49,15 +54,28 @@ struct radv_macos_surface {
    CALayer *layer;
 };
 
+struct radv_macos_iosurf_slot {
+   IOSurfaceRef surf;
+   VkImage linear_img;
+   struct radv_device_memory *linear_mem;
+   VkFence blit_fence;
+   bool in_flight;
+};
+
 struct radv_macos_swapchain_image {
    VkImage image;
    VkDeviceMemory memory;
-   VkBuffer readback_buf;
-   VkDeviceMemory readback_mem;
-   void *readback_ptr;
    VkCommandPool cmd_pool;
-   VkCommandBuffer copy_cmd;
-   VkFence copy_fence;
+   VkCommandBuffer blit_cmds[RADV_MACOS_WSI_IOSURFACE_POOL];
+   uint64_t submitted_seq;
+   uint64_t completed_seq;
+};
+
+struct radv_macos_present_item {
+   uint32_t img_idx;
+   uint32_t pool_idx;
+   uint64_t seq;
+   uint64_t submit_ns;
 };
 
 struct radv_macos_present_box {
@@ -99,23 +117,37 @@ struct radv_macos_swapchain {
    CALayer *parent_layer;
    CALayer *content_layer;
    pthread_mutex_t lock;
+   pthread_cond_t seq_cond;
+   pthread_cond_t pool_cond;
+   pthread_cond_t present_q_cond;
    struct radv_macos_present_box *present_box;
    VkFormat format;
+   VkFormat linear_format;
    VkExtent2D extent;
    uint32_t stride;
+   uint64_t iosurf_alloc_size;
    uint32_t image_count;
    uint32_t next_acquire_idx;
-   bool needs_rb_swap;
-   bool is_a2b10g10r10;
+   bool use_direct_copy;
    struct radv_macos_swapchain_image images[RADV_MACOS_WSI_MAX_IMAGES];
-   IOSurfaceRef iosurface_pool[RADV_MACOS_WSI_IOSURFACE_POOL];
+   struct radv_macos_iosurf_slot iosurf_slots[RADV_MACOS_WSI_IOSURFACE_POOL];
    uint32_t iosurface_pool_count;
    uint32_t next_pool_idx;
    IOSurfaceRef last_presented_surf;
 
+   /* Ordered asynchronous background presentation thread */
+   pthread_t present_thread;
+   bool present_thread_started;
+   bool present_thread_stop;
+   struct radv_macos_present_item present_q[RADV_MACOS_WSI_PRESENT_Q_CAP];
+   uint32_t present_q_head;
+   uint32_t present_q_tail;
+   uint32_t present_q_count;
+
    /* Optional zero-overhead telemetry / lossless frame dump (env-gated) */
    uint32_t sc_id;
    bool stats_enabled;
+   bool perf_stats_enabled;
    bool debug_slots;
    uint32_t debug_acquire_count;
    uint32_t debug_present_count;
@@ -126,6 +158,12 @@ struct radv_macos_swapchain {
    uint64_t report_frames;
    double min_dt_ms;
    double max_dt_ms;
+   double perf_wait_fence_ms;
+   double perf_present_submit_ms;
+   double perf_acquire_wait_ms;
+   uint64_t perf_frames;
+   uint64_t perf_acquires;
+   uint64_t perf_last_report_ns;
    const char *dump_dir;
    const char *dump_trigger;
    uint64_t dump_start;
@@ -180,11 +218,10 @@ query_layer_pixel_size(CALayer *layer, uint32_t *out_w, uint32_t *out_h)
 }
 
 static IOSurfaceRef
-create_bgra_iosurface(uint32_t width, uint32_t height, uint32_t stride)
+create_bgra_iosurface(uint32_t width, uint32_t height, uint32_t stride, uint64_t alloc_size)
 {
    @autoreleasepool {
       uint32_t bpe = 4u;
-      uint32_t alloc_size = stride * height;
       uint32_t pix_fmt = 'BGRA'; /* kCVPixelFormatType_32BGRA */
       NSDictionary *props = @{
          (NSString *)kIOSurfaceWidth : @(width),
@@ -196,6 +233,214 @@ create_bgra_iosurface(uint32_t width, uint32_t height, uint32_t stride)
       };
       return IOSurfaceCreate((CFDictionaryRef)props);
    }
+}
+
+static void
+schedule_layer_present(struct radv_macos_swapchain *sc, IOSurfaceRef target_surf)
+{
+   @autoreleasepool {
+      CALayer *sub = sc->content_layer;
+      CALayer *parent = sc->parent_layer;
+      struct radv_macos_present_box *box = sc->present_box;
+      if (!sub || !parent || !box)
+         return;
+
+      if ([NSThread isMainThread]) {
+         bool destroyed = false;
+         pthread_mutex_lock(&box->mtx);
+         destroyed = box->destroyed;
+         pthread_mutex_unlock(&box->mtx);
+         if (!destroyed) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            sub.frame = parent.bounds;
+            sub.contents = (id)target_surf;
+            [CATransaction commit];
+         }
+         return;
+      }
+
+      bool schedule_blk = false;
+      pthread_mutex_lock(&box->mtx);
+      if (!box->destroyed) {
+         if (box->pending_surf)
+            CFRelease(box->pending_surf);
+         box->pending_surf = target_surf;
+         CFRetain(box->pending_surf);
+         if (!box->scheduled) {
+            box->scheduled = true;
+            atomic_fetch_add(&box->refcount, 1);
+            schedule_blk = true;
+         }
+      }
+      pthread_mutex_unlock(&box->mtx);
+
+      if (schedule_blk) {
+         CFRetain((CFTypeRef)sub);
+         CFRetain((CFTypeRef)parent);
+         dispatch_async(dispatch_get_main_queue(), ^{
+            IOSurfaceRef to_show = NULL;
+            pthread_mutex_lock(&box->mtx);
+            box->scheduled = false;
+            if (!box->destroyed && box->pending_surf) {
+               to_show = box->pending_surf;
+               box->pending_surf = NULL;
+            }
+            pthread_mutex_unlock(&box->mtx);
+
+            if (to_show) {
+               [CATransaction begin];
+               [CATransaction setDisableActions:YES];
+               sub.frame = parent.bounds;
+               sub.contents = (id)to_show;
+               [CATransaction commit];
+               CFRelease(to_show);
+            }
+            CFRelease((CFTypeRef)parent);
+            CFRelease((CFTypeRef)sub);
+            present_box_unref(box);
+         });
+      }
+   }
+}
+
+static void *
+present_thread_main(void *arg)
+{
+   struct radv_macos_swapchain *sc = (struct radv_macos_swapchain *)arg;
+   struct radv_device *device = sc->device;
+   VkDevice vk_dev = radv_device_to_handle(device);
+   const struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
+
+   while (true) {
+      pthread_mutex_lock(&sc->lock);
+      while (sc->present_q_count == 0 && !sc->present_thread_stop)
+         pthread_cond_wait(&sc->present_q_cond, &sc->lock);
+      if (sc->present_q_count == 0 && sc->present_thread_stop) {
+         pthread_mutex_unlock(&sc->lock);
+         break;
+      }
+      struct radv_macos_present_item item = sc->present_q[sc->present_q_head];
+      sc->present_q_head = (sc->present_q_head + 1u) % RADV_MACOS_WSI_PRESENT_Q_CAP;
+      sc->present_q_count--;
+      pthread_mutex_unlock(&sc->lock);
+
+      struct radv_macos_iosurf_slot *slot = &sc->iosurf_slots[item.pool_idx];
+
+      uint64_t t_wf0 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
+      VkResult res = disp->WaitForFences(vk_dev, 1, &slot->blit_fence, VK_TRUE,
+                                         RADV_MACOS_WSI_FENCE_TIMEOUT_NS);
+      uint64_t t_wf1 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
+
+      /* Release swapchain image slot immediately so AcquireNextImage can reuse it */
+      pthread_mutex_lock(&sc->lock);
+      if (item.seq > sc->images[item.img_idx].completed_seq)
+         sc->images[item.img_idx].completed_seq = item.seq;
+      pthread_cond_broadcast(&sc->seq_cond);
+
+      bool stopping = sc->present_thread_stop;
+      uint64_t frame_num = 0;
+      bool do_dump = false;
+      uint64_t dump_idx = 0;
+
+      if (res == VK_SUCCESS && !stopping) {
+         sc->present_count++;
+         frame_num = sc->present_count;
+         uint64_t now_ns = wsi_monotonic_ns();
+         if (sc->stats_enabled) {
+            if (sc->present_count == 1) {
+               sc->first_present_ns = now_ns;
+               sc->last_report_ns = now_ns;
+            } else {
+               double dt_ms = (double)(now_ns - sc->last_present_ns) / 1e6;
+               if (dt_ms < sc->min_dt_ms)
+                  sc->min_dt_ms = dt_ms;
+               if (dt_ms > sc->max_dt_ms)
+                  sc->max_dt_ms = dt_ms;
+               sc->report_frames++;
+               double win_s = (double)(now_ns - sc->last_report_ns) / 1e9;
+               if (win_s >= 1.0) {
+                  fprintf(stderr, "radv-wsi-macos: frame=%llu fps=%.2f dt_last=%.2fms (%ux%u)\n",
+                          (unsigned long long)sc->present_count, (double)sc->report_frames / win_s,
+                          dt_ms, sc->extent.width, sc->extent.height);
+                  sc->last_report_ns = now_ns;
+                  sc->report_frames = 0;
+               }
+            }
+            sc->last_present_ns = now_ns;
+         }
+         if (sc->perf_stats_enabled && sc->extent.width >= 800u) {
+            sc->perf_wait_fence_ms += (double)(t_wf1 - t_wf0) / 1e6;
+            sc->perf_frames++;
+            if (sc->perf_last_report_ns == 0)
+               sc->perf_last_report_ns = now_ns;
+            double pwin = (double)(now_ns - sc->perf_last_report_ns) / 1e9;
+            if (pwin >= 2.0 && sc->perf_frames > 0) {
+               double acq_ms = sc->perf_acquires ? (sc->perf_acquire_wait_ms / (double)sc->perf_acquires) : 0.0;
+               fprintf(stderr,
+                       "radv-perf-wsi: fps=%.2f async_wait_fence_ms=%.2f present_submit_ms=%.2f acquire_wait_ms=%.2f cpu_unpack_memcpy_ms=0.00 (n=%llu)\n",
+                       (double)sc->perf_frames / pwin,
+                       sc->perf_wait_fence_ms / (double)sc->perf_frames,
+                       sc->perf_present_submit_ms / (double)sc->perf_frames,
+                       acq_ms,
+                       (unsigned long long)sc->perf_frames);
+               sc->perf_wait_fence_ms = 0.0;
+               sc->perf_present_submit_ms = 0.0;
+               sc->perf_acquire_wait_ms = 0.0;
+               sc->perf_frames = 0;
+               sc->perf_acquires = 0;
+               sc->perf_last_report_ns = now_ns;
+            }
+         }
+         if (sc->dump_dir && sc->dump_count > 0 && sc->dumped_frames < sc->dump_count) {
+            bool active = sc->dump_trigger ? (access(sc->dump_trigger, F_OK) == 0)
+                                           : (frame_num >= sc->dump_start);
+            if (active && ((frame_num % sc->dump_stride) == 0)) {
+               do_dump = true;
+               dump_idx = sc->dumped_frames++;
+            }
+         }
+      }
+      pthread_mutex_unlock(&sc->lock);
+
+      if (res != VK_SUCCESS) {
+         fprintf(stderr, "radv-wsi-macos: async blit fence wait failed: VkResult=%d\n", (int)res);
+      } else if (!stopping) {
+         if (do_dump) {
+            IOSurfaceLock(slot->surf, kIOSurfaceLockReadOnly, NULL);
+            const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(slot->surf);
+            if (base) {
+               char path[512];
+               snprintf(path, sizeof(path), "%s/sc%u_f%05llu_%ux%u_s%u.bgra",
+                        sc->dump_dir, sc->sc_id, (unsigned long long)dump_idx,
+                        sc->extent.width, sc->extent.height, sc->stride);
+               FILE *fp = fopen(path, "wb");
+               if (fp) {
+                  uint32_t row_bytes = sc->extent.width * 4u;
+                  if (sc->stride == row_bytes) {
+                     fwrite(base, 1, (size_t)sc->stride * sc->extent.height, fp);
+                  } else {
+                     for (uint32_t y = 0; y < sc->extent.height; y++)
+                        fwrite(base + (size_t)y * sc->stride, 1, row_bytes, fp);
+                  }
+                  fclose(fp);
+               }
+            }
+            IOSurfaceUnlock(slot->surf, kIOSurfaceLockReadOnly, NULL);
+         }
+
+         schedule_layer_present(sc, slot->surf);
+      }
+
+      pthread_mutex_lock(&sc->lock);
+      if (res == VK_SUCCESS && !stopping)
+         sc->last_presented_surf = slot->surf;
+      slot->in_flight = false;
+      pthread_cond_broadcast(&sc->pool_cond);
+      pthread_mutex_unlock(&sc->lock);
+   }
+
+   return NULL;
 }
 
 /* Instance / Surface Entrypoints */
@@ -399,22 +644,36 @@ radv_GetDeviceGroupSurfacePresentModesKHR(VkDevice device, VkSurfaceKHR surface,
 /* Swapchain Lifecycle & Presentation */
 
 static void
+destroy_iosurf_slot(struct radv_device *device, struct radv_macos_iosurf_slot *slot)
+{
+   VkDevice vk_dev = radv_device_to_handle(device);
+   const struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
+
+   if (slot->blit_fence != VK_NULL_HANDLE)
+      disp->DestroyFence(vk_dev, slot->blit_fence, NULL);
+   if (slot->linear_img != VK_NULL_HANDLE)
+      disp->DestroyImage(vk_dev, slot->linear_img, NULL);
+   if (slot->linear_mem) {
+      if (slot->linear_mem->bo) {
+         device->ws->buffer_destroy(device->ws, slot->linear_mem->bo);
+         slot->linear_mem->bo = NULL;
+      }
+      vk_device_memory_destroy(&device->vk, NULL, &slot->linear_mem->vk);
+      slot->linear_mem = NULL;
+   }
+   if (slot->surf)
+      CFRelease(slot->surf);
+   memset(slot, 0, sizeof(*slot));
+}
+
+static void
 destroy_swapchain_image(struct radv_device *device, struct radv_macos_swapchain_image *img)
 {
    VkDevice vk_dev = radv_device_to_handle(device);
    const struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
 
-   if (img->copy_fence != VK_NULL_HANDLE)
-      disp->DestroyFence(vk_dev, img->copy_fence, NULL);
    if (img->cmd_pool != VK_NULL_HANDLE)
       disp->DestroyCommandPool(vk_dev, img->cmd_pool, NULL);
-   if (img->readback_mem != VK_NULL_HANDLE) {
-      if (img->readback_ptr)
-         disp->UnmapMemory(vk_dev, img->readback_mem);
-      disp->FreeMemory(vk_dev, img->readback_mem, NULL);
-   }
-   if (img->readback_buf != VK_NULL_HANDLE)
-      disp->DestroyBuffer(vk_dev, img->readback_buf, NULL);
    if (img->memory != VK_NULL_HANDLE)
       disp->FreeMemory(vk_dev, img->memory, NULL);
    if (img->image != VK_NULL_HANDLE)
@@ -473,9 +732,15 @@ radv_CreateSwapchainKHR(VkDevice _device,
    sc->parent_layer = surf->layer;
    CFRetain((CFTypeRef)sc->parent_layer);
    pthread_mutex_init(&sc->lock, NULL);
+   pthread_cond_init(&sc->seq_cond, NULL);
+   pthread_cond_init(&sc->pool_cond, NULL);
+   pthread_cond_init(&sc->present_q_cond, NULL);
    sc->present_box = present_box_create();
    if (!sc->present_box) {
       CFRelease((CFTypeRef)sc->parent_layer);
+      pthread_cond_destroy(&sc->present_q_cond);
+      pthread_cond_destroy(&sc->pool_cond);
+      pthread_cond_destroy(&sc->seq_cond);
       pthread_mutex_destroy(&sc->lock);
       vk_object_free(&device->vk, pAllocator, sc);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -514,6 +779,11 @@ radv_CreateSwapchainKHR(VkDevice _device,
    }
 
    sc->format = pCreateInfo->imageFormat;
+   sc->linear_format = (sc->format == VK_FORMAT_B8G8R8A8_SRGB || sc->format == VK_FORMAT_R8G8B8A8_SRGB)
+                          ? VK_FORMAT_B8G8R8A8_SRGB
+                          : VK_FORMAT_B8G8R8A8_UNORM;
+   sc->use_direct_copy = (sc->format == VK_FORMAT_B8G8R8A8_UNORM || sc->format == VK_FORMAT_B8G8R8A8_SRGB);
+
    sc->extent = pCreateInfo->imageExtent;
    if (sc->extent.width == 0 || sc->extent.height == 0)
       query_layer_pixel_size(surf->layer, &sc->extent.width, &sc->extent.height);
@@ -522,16 +792,14 @@ radv_CreateSwapchainKHR(VkDevice _device,
    if (sc->extent.height == 0)
       sc->extent.height = 480;
 
-   /* 64-byte aligned row stride so bufferRowLength (in pixels) is exact multiple of 16 */
-   sc->stride = align(sc->extent.width * 4u, 64u);
    sc->image_count = CLAMP(pCreateInfo->minImageCount, 2u, RADV_MACOS_WSI_MAX_IMAGES);
    sc->next_acquire_idx = 0;
-   sc->needs_rb_swap = (sc->format == VK_FORMAT_R8G8B8A8_UNORM || sc->format == VK_FORMAT_R8G8B8A8_SRGB);
-   sc->is_a2b10g10r10 = (sc->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
 
    sc->sc_id = atomic_fetch_add(&g_next_sc_id, 1u);
    const char *stats_env = getenv("ACCELVK_WSI_STATS");
    sc->stats_enabled = (stats_env && stats_env[0] == '1');
+   const char *perf_env = getenv("ACCELVK_PERF_STATS");
+   sc->perf_stats_enabled = (perf_env && perf_env[0] == '1');
    const char *dbg_slots_env = getenv("ACCELVK_WSI_DEBUG_SLOTS");
    sc->debug_slots = (dbg_slots_env && dbg_slots_env[0] == '1');
    sc->min_dt_ms = 1e9;
@@ -551,28 +819,113 @@ radv_CreateSwapchainKHR(VkDevice _device,
       sc->dump_dir = NULL;
       sc->dump_trigger = NULL;
    }
+
+   VkResult result = VK_SUCCESS;
+
+   /* Query exact RADV linear image rowPitch and allocation size for zero-copy IOSurface backing */
+   VkImageCreateInfo lin_ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = sc->linear_format,
+      .extent = { sc->extent.width, sc->extent.height, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_LINEAR,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage probe_img = VK_NULL_HANDLE;
+   result = disp->CreateImage(_device, &lin_ici, NULL, &probe_img);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   VkMemoryRequirements lin_req;
+   disp->GetImageMemoryRequirements(_device, probe_img, &lin_req);
+   VkImageSubresource lin_subres = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .arrayLayer = 0 };
+   VkSubresourceLayout lin_layout;
+   memset(&lin_layout, 0, sizeof(lin_layout));
+   disp->GetImageSubresourceLayout(_device, probe_img, &lin_subres, &lin_layout);
+   disp->DestroyImage(_device, probe_img, NULL);
+
+   sc->stride = lin_layout.rowPitch ? (uint32_t)lin_layout.rowPitch : align(sc->extent.width * 4u, 256u);
+   sc->iosurf_alloc_size = align64(MAX2(lin_req.size, (uint64_t)sc->stride * sc->extent.height), 4096ULL);
+
+   uint32_t host_idx = find_mem_type(pdev, lin_req.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+   if (host_idx == UINT32_MAX)
+      host_idx = find_mem_type(pdev, lin_req.memoryTypeBits, 0);
+   if (host_idx == UINT32_MAX) {
+      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      goto fail;
+   }
+
    if (sc->stats_enabled) {
-      fprintf(stderr, "radv-wsi-macos: created swapchain#%u %ux%u fmt=%d images=%u old=%p\n",
-              sc->sc_id, sc->extent.width, sc->extent.height, (int)sc->format, sc->image_count,
-              (void *)(uintptr_t)pCreateInfo->oldSwapchain);
+      fprintf(stderr, "radv-wsi-macos: created swapchain#%u %ux%u fmt=%d lin_fmt=%d stride=%u images=%u zerocopy=1 old=%p\n",
+              sc->sc_id, sc->extent.width, sc->extent.height, (int)sc->format, (int)sc->linear_format,
+              sc->stride, sc->image_count, (void *)(uintptr_t)pCreateInfo->oldSwapchain);
+   }
+
+   /* Decoupled 6-buffer zero-copy GPU-direct IOSurface pool */
+   sc->iosurface_pool_count = RADV_MACOS_WSI_IOSURFACE_POOL;
+   sc->next_pool_idx = 0;
+   sc->last_presented_surf = NULL;
+   for (uint32_t p = 0; p < sc->iosurface_pool_count; p++) {
+      struct radv_macos_iosurf_slot *slot = &sc->iosurf_slots[p];
+      slot->surf = create_bgra_iosurface(sc->extent.width, sc->extent.height,
+                                         sc->stride, sc->iosurf_alloc_size);
+      if (!slot->surf) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+
+      uint32_t sid = IOSurfaceGetID(slot->surf);
+      uint64_t surf_sz = MAX2(sc->iosurf_alloc_size, (uint64_t)IOSurfaceGetAllocSize(slot->surf));
+      struct radeon_winsys_bo *bo = NULL;
+      result = radv_ioaccel_winsys_import_iosurface(device->ws, sid, surf_sz, &bo);
+      if (result != VK_SUCCESS || !bo) {
+         if (result == VK_SUCCESS)
+            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto fail;
+      }
+
+      result = disp->CreateImage(_device, &lin_ici, NULL, &slot->linear_img);
+      if (result != VK_SUCCESS) {
+         device->ws->buffer_destroy(device->ws, bo);
+         goto fail;
+      }
+
+      VkMemoryAllocateInfo mai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = bo->size,
+         .memoryTypeIndex = host_idx,
+      };
+      struct radv_device_memory *mem = vk_device_memory_create(&device->vk, &mai, NULL, sizeof(*mem));
+      if (!mem) {
+         device->ws->buffer_destroy(device->ws, bo);
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+      mem->bo = bo;
+      mem->alloc_size = bo->size;
+      mem->heap_index = pdev->memory_properties.memoryTypes[host_idx].heapIndex;
+      slot->linear_mem = mem;
+
+      result = disp->BindImageMemory(_device, slot->linear_img, radv_device_memory_to_handle(mem), 0);
+      if (result != VK_SUCCESS)
+         goto fail;
+
+      VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+      result = disp->CreateFence(_device, &fci, NULL, &slot->blit_fence);
+      if (result != VK_SUCCESS)
+         goto fail;
+      slot->in_flight = false;
    }
 
    const VkImageFormatListCreateInfo *fmt_list =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
-
-   VkResult result = VK_SUCCESS;
-
-   /* Decoupled IOSurface presentation pool (6 buffers) to avoid CPU-write vs WindowServer scanout races */
-   sc->iosurface_pool_count = RADV_MACOS_WSI_IOSURFACE_POOL;
-   sc->next_pool_idx = 0;
-   sc->last_presented_surf = NULL;
-   for (uint32_t i = 0; i < sc->iosurface_pool_count; i++) {
-      sc->iosurface_pool[i] = create_bgra_iosurface(sc->extent.width, sc->extent.height, sc->stride);
-      if (!sc->iosurface_pool[i]) {
-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
-         goto fail;
-      }
-   }
 
    uint32_t gfx_qf = 0;
    for (uint32_t i = 0; i < pdev->num_queues; i++) {
@@ -628,43 +981,7 @@ radv_CreateSwapchainKHR(VkDevice _device,
       if (result != VK_SUCCESS)
          goto fail;
 
-      /* 2. Linear HOST_VISIBLE|HOST_COHERENT readback staging buffer matching IOSurface stride */
-      VkDeviceSize buf_bytes = (VkDeviceSize)sc->stride * sc->extent.height;
-      VkBufferCreateInfo bci = {
-         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-         .size = buf_bytes,
-         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-      };
-      result = disp->CreateBuffer(_device, &bci, NULL, &img->readback_buf);
-      if (result != VK_SUCCESS)
-         goto fail;
-
-      VkMemoryRequirements buf_req;
-      disp->GetBufferMemoryRequirements(_device, img->readback_buf, &buf_req);
-      uint32_t host_idx = find_mem_type(pdev, buf_req.memoryTypeBits,
-                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-      if (host_idx == UINT32_MAX) {
-         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-         goto fail;
-      }
-      VkMemoryAllocateInfo buf_mai = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .allocationSize = buf_req.size,
-         .memoryTypeIndex = host_idx,
-      };
-      result = disp->AllocateMemory(_device, &buf_mai, NULL, &img->readback_mem);
-      if (result != VK_SUCCESS)
-         goto fail;
-      result = disp->BindBufferMemory(_device, img->readback_buf, img->readback_mem, 0);
-      if (result != VK_SUCCESS)
-         goto fail;
-      result = disp->MapMemory(_device, img->readback_mem, 0, buf_bytes, 0, &img->readback_ptr);
-      if (result != VK_SUCCESS)
-         goto fail;
-
-      /* 3. Pre-recorded present copy command buffer (PRESENT_SRC -> TRANSFER_SRC -> copy -> PRESENT_SRC) */
+      /* 2. Pre-recorded GPU-direct blit/copy command buffers for each IOSurface pool slot */
       VkCommandPoolCreateInfo cpci = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
          .queueFamilyIndex = gfx_qf,
@@ -677,73 +994,116 @@ radv_CreateSwapchainKHR(VkDevice _device,
          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
          .commandPool = img->cmd_pool,
          .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-         .commandBufferCount = 1,
+         .commandBufferCount = sc->iosurface_pool_count,
       };
-      result = disp->AllocateCommandBuffers(_device, &cbai, &img->copy_cmd);
+      result = disp->AllocateCommandBuffers(_device, &cbai, img->blit_cmds);
       if (result != VK_SUCCESS)
          goto fail;
 
-      VkCommandBufferBeginInfo cbbi = {
-         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-      };
-      result = disp->BeginCommandBuffer(img->copy_cmd, &cbbi);
-      if (result != VK_SUCCESS)
-         goto fail;
+      for (uint32_t p = 0; p < sc->iosurface_pool_count; p++) {
+         VkCommandBuffer cb = img->blit_cmds[p];
+         VkImage dst_img = sc->iosurf_slots[p].linear_img;
+         VkCommandBufferBeginInfo cbbi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         };
+         result = disp->BeginCommandBuffer(cb, &cbbi);
+         if (result != VK_SUCCESS)
+            goto fail;
 
-      VkImageMemoryBarrier to_src = {
-         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-         .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-         .image = img->image,
-         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-      };
-      disp->CmdPipelineBarrier(img->copy_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
+         VkImageMemoryBarrier pre_bars[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+               .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = img->image,
+               .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .srcAccessMask = 0,
+               .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = dst_img,
+               .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+         };
+         disp->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre_bars);
 
-      VkBufferImageCopy region = {
-         .bufferOffset = 0,
-         .bufferRowLength = sc->stride / 4u,
-         .bufferImageHeight = sc->extent.height,
-         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-         .imageOffset = { 0, 0, 0 },
-         .imageExtent = { sc->extent.width, sc->extent.height, 1 },
-      };
-      disp->CmdCopyImageToBuffer(img->copy_cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                 img->readback_buf, 1, &region);
+         if (sc->use_direct_copy) {
+            VkImageCopy copy_region = {
+               .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+               .srcOffset = { 0, 0, 0 },
+               .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+               .dstOffset = { 0, 0, 0 },
+               .extent = { sc->extent.width, sc->extent.height, 1 },
+            };
+            disp->CmdCopyImage(cb, img->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy_region);
+         } else {
+            VkImageBlit blit_region = {
+               .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+               .srcOffsets = {
+                  { 0, 0, 0 },
+                  { (int32_t)sc->extent.width, (int32_t)sc->extent.height, 1 },
+               },
+               .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+               .dstOffsets = {
+                  { 0, 0, 0 },
+                  { (int32_t)sc->extent.width, (int32_t)sc->extent.height, 1 },
+               },
+            };
+            disp->CmdBlitImage(cb, img->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit_region,
+                               VK_FILTER_NEAREST);
+         }
 
-      VkImageMemoryBarrier to_present = {
-         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-         .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-         .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-         .image = img->image,
-         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-      };
-      VkMemoryBarrier host_bar = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-      };
-      disp->CmdPipelineBarrier(img->copy_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                               0, 1, &host_bar, 0, NULL, 1, &to_present);
+         VkImageMemoryBarrier post_bars[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+               .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+               .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = img->image,
+               .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+               .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+               .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = dst_img,
+               .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+         };
+         disp->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                  0, 0, NULL, 0, NULL, 2, post_bars);
 
-      result = disp->EndCommandBuffer(img->copy_cmd);
-      if (result != VK_SUCCESS)
-         goto fail;
-
-      VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-      result = disp->CreateFence(_device, &fci, NULL, &img->copy_fence);
-      if (result != VK_SUCCESS)
-         goto fail;
+         result = disp->EndCommandBuffer(cb);
+         if (result != VK_SUCCESS)
+            goto fail;
+      }
    }
+
+   if (pthread_create(&sc->present_thread, NULL, present_thread_main, sc) != 0) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto fail;
+   }
+   sc->present_thread_started = true;
 
    *pSwapchain = radv_macos_swapchain_to_handle(sc);
    return VK_SUCCESS;
@@ -751,12 +1111,8 @@ radv_CreateSwapchainKHR(VkDevice _device,
 fail:
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
-   for (uint32_t i = 0; i < RADV_MACOS_WSI_IOSURFACE_POOL; i++) {
-      if (sc->iosurface_pool[i]) {
-         CFRelease(sc->iosurface_pool[i]);
-         sc->iosurface_pool[i] = NULL;
-      }
-   }
+   for (uint32_t p = 0; p < RADV_MACOS_WSI_IOSURFACE_POOL; p++)
+      destroy_iosurf_slot(device, &sc->iosurf_slots[p]);
    if (sc->present_box) {
       pthread_mutex_lock(&sc->present_box->mtx);
       sc->present_box->destroyed = true;
@@ -772,6 +1128,9 @@ fail:
       CFRelease((CFTypeRef)sc->content_layer);
    if (sc->parent_layer)
       CFRelease((CFTypeRef)sc->parent_layer);
+   pthread_cond_destroy(&sc->present_q_cond);
+   pthread_cond_destroy(&sc->pool_cond);
+   pthread_cond_destroy(&sc->seq_cond);
    pthread_mutex_destroy(&sc->lock);
    vk_object_free(&device->vk, pAllocator, sc);
    return result;
@@ -786,6 +1145,20 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
       return;
 
    VK_FROM_HANDLE(radv_macos_swapchain, sc, _swapchain);
+
+   /* Stop and join async present thread so all pending blit fences drain cleanly */
+   pthread_mutex_lock(&sc->lock);
+   sc->present_thread_stop = true;
+   pthread_cond_broadcast(&sc->present_q_cond);
+   pthread_cond_broadcast(&sc->seq_cond);
+   pthread_cond_broadcast(&sc->pool_cond);
+   pthread_mutex_unlock(&sc->lock);
+
+   if (sc->present_thread_started) {
+      pthread_join(sc->present_thread, NULL);
+      sc->present_thread_started = false;
+   }
+
    if (device->ws)
       device->ws->bo_wait_for_idle(device->ws, NULL);
 
@@ -812,16 +1185,15 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
    detach_content_layer(sc->content_layer);
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
-   for (uint32_t i = 0; i < RADV_MACOS_WSI_IOSURFACE_POOL; i++) {
-      if (sc->iosurface_pool[i]) {
-         CFRelease(sc->iosurface_pool[i]);
-         sc->iosurface_pool[i] = NULL;
-      }
-   }
+   for (uint32_t p = 0; p < RADV_MACOS_WSI_IOSURFACE_POOL; p++)
+      destroy_iosurf_slot(device, &sc->iosurf_slots[p]);
    if (sc->content_layer)
       CFRelease((CFTypeRef)sc->content_layer);
    if (sc->parent_layer)
       CFRelease((CFTypeRef)sc->parent_layer);
+   pthread_cond_destroy(&sc->present_q_cond);
+   pthread_cond_destroy(&sc->pool_cond);
+   pthread_cond_destroy(&sc->seq_cond);
    pthread_mutex_destroy(&sc->lock);
    vk_object_free(&device->vk, pAllocator, sc);
 }
@@ -848,9 +1220,27 @@ radv_AcquireNextImage2KHR(VkDevice _device, const VkAcquireNextImageInfoKHR *pAc
    VK_FROM_HANDLE(radv_device, device, _device);
    VK_FROM_HANDLE(radv_macos_swapchain, sc, pAcquireInfo->swapchain);
 
+   uint64_t t_acq0 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
    pthread_mutex_lock(&sc->lock);
    uint32_t idx = sc->next_acquire_idx;
    sc->next_acquire_idx = (idx + 1u) % sc->image_count;
+
+   /* Wait only for the target swapchain image's previous GPU blit to complete (safe slot reuse) */
+   struct radv_macos_swapchain_image *img = &sc->images[idx];
+   if (img->completed_seq < img->submitted_seq && !sc->present_thread_stop) {
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_sec += 5;
+      while (img->completed_seq < img->submitted_seq && !sc->present_thread_stop) {
+         if (pthread_cond_timedwait(&sc->seq_cond, &sc->lock, &ts) == ETIMEDOUT)
+            break;
+      }
+   }
+   if (sc->perf_stats_enabled && sc->extent.width >= 800u) {
+      sc->perf_acquire_wait_ms += (double)(wsi_monotonic_ns() - t_acq0) / 1e6;
+      sc->perf_acquires++;
+   }
+
    uint32_t dbg_acq = 0;
    bool log_acq = sc->debug_slots && sc->extent.width >= 800u && sc->debug_acquire_count < 30u;
    if (log_acq)
@@ -931,38 +1321,13 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          continue;
       }
 
-      struct radv_macos_swapchain_image *img = &sc->images[img_idx];
+      uint64_t t_sub0 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
 
-      /* 1. Reset fence unconditionally and submit pre-recorded GPU copy waiting on all render-finished semaphores */
-      uint64_t t_copy0 = sc->debug_slots ? wsi_monotonic_ns() : 0;
-      disp->ResetFences(vk_dev, 1, &img->copy_fence);
-      VkSubmitInfo si = {
-         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-         .waitSemaphoreCount = (s == 0) ? pPresentInfo->waitSemaphoreCount : 0,
-         .pWaitSemaphores = (s == 0) ? pPresentInfo->pWaitSemaphores : NULL,
-         .pWaitDstStageMask = (s == 0) ? wait_stages : NULL,
-         .commandBufferCount = 1,
-         .pCommandBuffers = &img->copy_cmd,
-      };
-      VkResult res = disp->QueueSubmit(_queue, 1, &si, img->copy_fence);
-      if (res == VK_SUCCESS)
-         res = disp->WaitForFences(vk_dev, 1, &img->copy_fence, VK_TRUE, RADV_MACOS_WSI_FENCE_TIMEOUT_NS);
-      disp->ResetFences(vk_dev, 1, &img->copy_fence);
-      uint64_t t_copy1 = sc->debug_slots ? wsi_monotonic_ns() : 0;
-
-      if (res != VK_SUCCESS) {
-         fprintf(stderr, "radv-wsi-macos: present copy submit/wait failed: VkResult=%d\n", (int)res);
-         if (pPresentInfo->pResults)
-            pPresentInfo->pResults[s] = res;
-         overall = res;
-         continue;
-      }
-
-      /* 2. Pick a free IOSurface from decoupled pool (!IOSurfaceIsInUse and not pending/active)
-       *    so CPU writes never race with WindowServer scanout/compositing.
+      /* 1. Pick a free zero-copy IOSurface pool slot (!in_flight && !IOSurfaceIsInUse
+       *    && != pending && != last_presented_surf) so GPU writes never race WindowServer.
        */
-      IOSurfaceRef target_surf = NULL;
-      for (int attempt = 0; attempt < 32 && !target_surf; attempt++) {
+      int chosen_pool = -1;
+      for (int attempt = 0; attempt < 32 && chosen_pool < 0; attempt++) {
          IOSurfaceRef pending = NULL;
          if (sc->present_box) {
             pthread_mutex_lock(&sc->present_box->mtx);
@@ -972,195 +1337,95 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          pthread_mutex_lock(&sc->lock);
          for (uint32_t k = 0; k < sc->iosurface_pool_count; k++) {
             uint32_t pool_idx = (sc->next_pool_idx + k) % sc->iosurface_pool_count;
-            IOSurfaceRef cand = sc->iosurface_pool[pool_idx];
-            if (cand && cand != pending && cand != sc->last_presented_surf && !IOSurfaceIsInUse(cand)) {
-               target_surf = cand;
+            struct radv_macos_iosurf_slot *cand = &sc->iosurf_slots[pool_idx];
+            if (!cand->in_flight && cand->surf &&
+                cand->surf != pending && cand->surf != sc->last_presented_surf &&
+                !IOSurfaceIsInUse(cand->surf)) {
+               cand->in_flight = true;
                sc->next_pool_idx = (pool_idx + 1u) % sc->iosurface_pool_count;
+               chosen_pool = (int)pool_idx;
                break;
             }
          }
          pthread_mutex_unlock(&sc->lock);
-         if (!target_surf)
+         if (chosen_pool < 0)
             usleep(500);
       }
-      if (!target_surf) {
+
+      /* Fallback: wait for any non-in-flight pool slot so we never overwrite an active GPU blit */
+      if (chosen_pool < 0) {
          pthread_mutex_lock(&sc->lock);
-         uint32_t pool_idx = sc->next_pool_idx;
-         sc->next_pool_idx = (pool_idx + 1u) % sc->iosurface_pool_count;
-         target_surf = sc->iosurface_pool[pool_idx];
+         struct timespec ts;
+         clock_gettime(CLOCK_REALTIME, &ts);
+         ts.tv_sec += 5;
+         while (chosen_pool < 0 && !sc->present_thread_stop) {
+            for (uint32_t k = 0; k < sc->iosurface_pool_count; k++) {
+               uint32_t pool_idx = (sc->next_pool_idx + k) % sc->iosurface_pool_count;
+               if (!sc->iosurf_slots[pool_idx].in_flight) {
+                  sc->iosurf_slots[pool_idx].in_flight = true;
+                  sc->next_pool_idx = (pool_idx + 1u) % sc->iosurface_pool_count;
+                  chosen_pool = (int)pool_idx;
+                  break;
+               }
+            }
+            if (chosen_pool < 0) {
+               if (pthread_cond_timedwait(&sc->pool_cond, &sc->lock, &ts) == ETIMEDOUT)
+                  break;
+            }
+         }
          pthread_mutex_unlock(&sc->lock);
       }
 
-      /* Copy linear buffer into selected free BGRA8 IOSurface */
-      IOSurfaceLock(target_surf, 0, NULL);
-      uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(target_surf);
-      const uint8_t *src = (const uint8_t *)img->readback_ptr;
-      size_t total_bytes = (size_t)sc->stride * sc->extent.height;
-      if (sc->is_a2b10g10r10) {
-         for (uint32_t y = 0; y < sc->extent.height; y++) {
-            const uint32_t *srow = (const uint32_t *)(src + (size_t)y * sc->stride);
-            uint8_t *drow = dst + (size_t)y * sc->stride;
-            for (uint32_t x = 0; x < sc->extent.width; x++) {
-               uint32_t p = srow[x];
-               drow[x * 4 + 0] = (uint8_t)((p >> 22) & 0xFFu); /* B */
-               drow[x * 4 + 1] = (uint8_t)((p >> 12) & 0xFFu); /* G */
-               drow[x * 4 + 2] = (uint8_t)((p >>  2) & 0xFFu); /* R */
-               drow[x * 4 + 3] = 0xFFu;
-            }
-         }
-      } else if (!sc->needs_rb_swap) {
-         memcpy(dst, src, total_bytes);
-      } else {
-         for (uint32_t y = 0; y < sc->extent.height; y++) {
-            const uint8_t *srow = src + (size_t)y * sc->stride;
-            uint8_t *drow = dst + (size_t)y * sc->stride;
-            for (uint32_t x = 0; x < sc->extent.width; x++) {
-               drow[x * 4 + 0] = srow[x * 4 + 2];
-               drow[x * 4 + 1] = srow[x * 4 + 1];
-               drow[x * 4 + 2] = srow[x * 4 + 0];
-               drow[x * 4 + 3] = srow[x * 4 + 3];
-            }
-         }
+      if (chosen_pool < 0) {
+         if (pPresentInfo->pResults)
+            pPresentInfo->pResults[s] = VK_ERROR_DEVICE_LOST;
+         overall = VK_ERROR_DEVICE_LOST;
+         continue;
       }
 
-      /* Optional lossless native-res swapchain frame capture (env-gated, zero cost when unset) */
-      uint64_t frame_num = 0;
+      struct radv_macos_swapchain_image *img = &sc->images[img_idx];
+      struct radv_macos_iosurf_slot *slot = &sc->iosurf_slots[chosen_pool];
+
+      /* 2. Submit pre-recorded GPU-direct blit/copy to IOSurface asynchronously (NO WaitForFences!) */
+      disp->ResetFences(vk_dev, 1, &slot->blit_fence);
+      VkSubmitInfo si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .waitSemaphoreCount = (s == 0) ? pPresentInfo->waitSemaphoreCount : 0,
+         .pWaitSemaphores = (s == 0) ? pPresentInfo->pWaitSemaphores : NULL,
+         .pWaitDstStageMask = (s == 0) ? wait_stages : NULL,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &img->blit_cmds[chosen_pool],
+      };
+      VkResult res = disp->QueueSubmit(_queue, 1, &si, slot->blit_fence);
+      if (res != VK_SUCCESS) {
+         fprintf(stderr, "radv-wsi-macos: present blit QueueSubmit failed: VkResult=%d\n", (int)res);
+         pthread_mutex_lock(&sc->lock);
+         slot->in_flight = false;
+         pthread_cond_broadcast(&sc->pool_cond);
+         pthread_mutex_unlock(&sc->lock);
+         if (pPresentInfo->pResults)
+            pPresentInfo->pResults[s] = res;
+         overall = res;
+         continue;
+      }
+
+      /* 3. Hand off to ordered async present thread and return immediately to the app */
+      uint64_t t_sub1 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
       pthread_mutex_lock(&sc->lock);
-      sc->present_count++;
-      frame_num = sc->present_count;
-      uint64_t now_ns = wsi_monotonic_ns();
-      if (sc->stats_enabled) {
-         if (sc->present_count == 1) {
-            sc->first_present_ns = now_ns;
-            sc->last_report_ns = now_ns;
-         } else {
-            double dt_ms = (double)(now_ns - sc->last_present_ns) / 1e6;
-            if (dt_ms < sc->min_dt_ms)
-               sc->min_dt_ms = dt_ms;
-            if (dt_ms > sc->max_dt_ms)
-               sc->max_dt_ms = dt_ms;
-            sc->report_frames++;
-            double win_s = (double)(now_ns - sc->last_report_ns) / 1e9;
-            if (win_s >= 1.0) {
-               fprintf(stderr, "radv-wsi-macos: frame=%llu fps=%.2f dt_last=%.2fms (%ux%u)\n",
-                       (unsigned long long)sc->present_count, (double)sc->report_frames / win_s,
-                       dt_ms, sc->extent.width, sc->extent.height);
-               sc->last_report_ns = now_ns;
-               sc->report_frames = 0;
-            }
-         }
-         sc->last_present_ns = now_ns;
-      }
-      bool do_dump = false;
-      uint64_t dump_idx = 0;
-      uint32_t dbg_pres = 0;
-      bool log_pres = sc->debug_slots && sc->extent.width >= 800u && sc->debug_present_count < 30u;
-      if (log_pres)
-         dbg_pres = ++sc->debug_present_count;
-      if (sc->dump_dir && sc->dump_count > 0 && sc->dumped_frames < sc->dump_count) {
-         bool active = sc->dump_trigger ? (access(sc->dump_trigger, F_OK) == 0)
-                                        : (frame_num >= sc->dump_start);
-         if (active && ((frame_num % sc->dump_stride) == 0)) {
-            do_dump = true;
-            dump_idx = sc->dumped_frames++;
-         }
-      }
+      while (sc->present_q_count >= RADV_MACOS_WSI_PRESENT_Q_CAP && !sc->present_thread_stop)
+         pthread_cond_wait(&sc->pool_cond, &sc->lock);
+      uint64_t seq = ++img->submitted_seq;
+      struct radv_macos_present_item *it = &sc->present_q[sc->present_q_tail];
+      it->img_idx = img_idx;
+      it->pool_idx = (uint32_t)chosen_pool;
+      it->seq = seq;
+      it->submit_ns = t_sub1;
+      sc->present_q_tail = (sc->present_q_tail + 1u) % RADV_MACOS_WSI_PRESENT_Q_CAP;
+      sc->present_q_count++;
+      if (sc->perf_stats_enabled && sc->extent.width >= 800u)
+         sc->perf_present_submit_ms += (double)(t_sub1 - t_sub0) / 1e6;
+      pthread_cond_signal(&sc->present_q_cond);
       pthread_mutex_unlock(&sc->lock);
-
-      if (log_pres) {
-         struct radv_image *rimg = radv_image_from_handle(img->image);
-         uint64_t img_va = rimg ? rimg->bindings[0].addr : 0;
-         uint32_t fnv = 2166136261u;
-         uint32_t nz = 0;
-         size_t step = MAX2((size_t)4, total_bytes / 256u) & ~((size_t)3u);
-         uint32_t samples = 0;
-         for (size_t off = 0; off + 4 <= total_bytes && samples < 256u; off += step, samples++) {
-            uint32_t px = *(const uint32_t *)(dst + off);
-            if ((px & 0x00FFFFFFu) != 0)
-               nz++;
-            fnv ^= px;
-            fnv *= 16777619u;
-         }
-         fprintf(stderr, "radv-wsi-slot: present#%u frame=%llu sc#%u img_idx=%u wait_sems=%u img_va=0x%llx copy_ms=%.2f nz=%u/%u hash=0x%08x\n",
-                 dbg_pres, (unsigned long long)frame_num, sc->sc_id, img_idx,
-                 (s == 0) ? pPresentInfo->waitSemaphoreCount : 0u,
-                 (unsigned long long)img_va, (double)(t_copy1 - t_copy0) / 1e6,
-                 nz, samples, fnv);
-      }
-
-      if (do_dump) {
-         char path[512];
-         snprintf(path, sizeof(path), "%s/sc%u_f%05llu_%ux%u_s%u.bgra",
-                  sc->dump_dir, sc->sc_id, (unsigned long long)dump_idx,
-                  sc->extent.width, sc->extent.height, sc->stride);
-         FILE *fp = fopen(path, "wb");
-         if (fp) {
-            fwrite(dst, 1, total_bytes, fp);
-            fclose(fp);
-         }
-      }
-      IOSurfaceUnlock(target_surf, 0, NULL);
-
-      pthread_mutex_lock(&sc->lock);
-      sc->last_presented_surf = target_surf;
-      pthread_mutex_unlock(&sc->lock);
-
-      /* 3. Update private plain CALayer sublayer with coalesced main-thread CATransaction */
-      @autoreleasepool {
-         CALayer *sub = sc->content_layer;
-         CALayer *parent = sc->parent_layer;
-         if ([NSThread isMainThread]) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            if (parent)
-               sub.frame = parent.bounds;
-            sub.contents = (id)target_surf;
-            [CATransaction commit];
-         } else {
-            struct radv_macos_present_box *box = sc->present_box;
-            bool schedule_blk = false;
-            pthread_mutex_lock(&box->mtx);
-            if (!box->destroyed) {
-               if (box->pending_surf)
-                  CFRelease(box->pending_surf);
-               box->pending_surf = target_surf;
-               CFRetain(box->pending_surf);
-               if (!box->scheduled) {
-                  box->scheduled = true;
-                  atomic_fetch_add(&box->refcount, 1);
-                  schedule_blk = true;
-               }
-            }
-            pthread_mutex_unlock(&box->mtx);
-
-            if (schedule_blk) {
-               CFRetain((CFTypeRef)sub);
-               CFRetain((CFTypeRef)parent);
-               dispatch_async(dispatch_get_main_queue(), ^{
-                  IOSurfaceRef to_show = NULL;
-                  pthread_mutex_lock(&box->mtx);
-                  box->scheduled = false;
-                  if (!box->destroyed && box->pending_surf) {
-                     to_show = box->pending_surf;
-                     box->pending_surf = NULL;
-                  }
-                  pthread_mutex_unlock(&box->mtx);
-
-                  if (to_show) {
-                     [CATransaction begin];
-                     [CATransaction setDisableActions:YES];
-                     sub.frame = parent.bounds;
-                     sub.contents = (id)to_show;
-                     [CATransaction commit];
-                     CFRelease(to_show);
-                  }
-                  CFRelease((CFTypeRef)parent);
-                  CFRelease((CFTypeRef)sub);
-                  present_box_unref(box);
-               });
-            }
-         }
-      }
 
       if (pPresentInfo->pResults)
          pPresentInfo->pResults[s] = VK_SUCCESS;

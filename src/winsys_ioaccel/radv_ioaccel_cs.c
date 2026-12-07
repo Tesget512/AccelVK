@@ -461,11 +461,77 @@ struct submit_completion_payload {
    struct radv_ioaccel_ctx *ctx;
    enum amd_ip_type ip;
    uint32_t kcmd_id;
+   void *kcmd_va;
+   uint32_t kcmd_sz;
    uint32_t seg_id;
+   void *seg_va;
+   uint32_t seg_sz;
    uint32_t signal_count;
    struct radv_ioaccel_sync_state **signal_states;
    uint64_t *signal_gens;
 };
+
+static bool
+cs_perf_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("ACCELVK_PERF_STATS");
+      cached = (e && e[0] == '1') ? 1 : 0;
+   }
+   return cached == 1;
+}
+
+static uint64_t
+cs_mono_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void
+cs_perf_record(uint32_t rsrc_count, uint64_t bp_ns, uint64_t snap_ns, uint64_t shmem_ns,
+               uint64_t cq_ns, uint64_t total_ns, bool pool_hit)
+{
+   static pthread_mutex_t pmtx = PTHREAD_MUTEX_INITIALIZER;
+   static uint64_t last_ns = 0, count = 0, rsrc_sum = 0, hits = 0;
+   static uint64_t bp_sum = 0, snap_sum = 0, shmem_sum = 0, cq_sum = 0, tot_sum = 0;
+
+   uint64_t now = cs_mono_ns();
+   pthread_mutex_lock(&pmtx);
+   if (last_ns == 0)
+      last_ns = now;
+   count++;
+   rsrc_sum += rsrc_count;
+   if (pool_hit)
+      hits++;
+   bp_sum += bp_ns;
+   snap_sum += snap_ns;
+   shmem_sum += shmem_ns;
+   cq_sum += cq_ns;
+   tot_sum += total_ns;
+   double win = (double)(now - last_ns) / 1e9;
+   if (win >= 2.0 && count > 0) {
+      fprintf(stderr,
+              "radv-perf-cs: submits/s=%.1f avg_rsrc=%.1f shmem_alloc_ms=%.3f bo_snap_ms=%.3f cq_submit_ms=%.3f bp_wait_ms=%.3f total_ms=%.3f pool_hit=%.0f%% (n=%llu)\n",
+              (double)count / win,
+              (double)rsrc_sum / (double)count,
+              (double)shmem_sum / 1e6 / (double)count,
+              (double)snap_sum / 1e6 / (double)count,
+              (double)cq_sum / 1e6 / (double)count,
+              (double)bp_sum / 1e6 / (double)count,
+              (double)tot_sum / 1e6 / (double)count,
+              (double)hits * 100.0 / (double)count,
+              (unsigned long long)count);
+      last_ns = now;
+      count = 0;
+      rsrc_sum = 0;
+      hits = 0;
+      bp_sum = snap_sum = shmem_sum = cq_sum = tot_sum = 0;
+   }
+   pthread_mutex_unlock(&pmtx);
+}
 
 static VkResult
 submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
@@ -476,10 +542,13 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
                 const uint64_t *cpu_sig_gens)
 {
    struct radv_ioaccel_winsys *ws = ctx->ws;
+   bool perf = cs_perf_enabled();
+   uint64_t t_all0 = perf ? cs_mono_ns() : 0;
 
    /* Backpressure on GFX queue (ip=0) so in-flight submissions never pile up and
     * starve WindowServer preemption or trip Apple's 6-second watchdog.
     */
+   uint64_t t_bp0 = perf ? t_all0 : 0;
    if (ip == AMD_IP_GFX) {
       struct timespec ts;
       clock_gettime(CLOCK_REALTIME, &ts);
@@ -491,22 +560,42 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       }
       pthread_mutex_unlock(&ctx->inflight_mtx);
    }
+   uint64_t t_bp1 = perf ? cs_mono_ns() : 0;
 
-   /* Snapshot all live BOs under bo_list_mtx and CFRetain their IOAccelResource refs
-    * until cq_submit returns so concurrent buffer_destroy on another thread cannot
-    * invalidate a resource_id mid-submission.
+   /* Snapshot all live BOs under bo_list_mtx using per-context reusable scratch arrays
+    * (eliminates 4x malloc/free per submit) and CFRetain their IOAccelResource refs
+    * until cq_submit returns.
     */
+   uint64_t t_snap0 = t_bp1;
+   pthread_mutex_lock(&ctx->submit_scratch_mtx);
    pthread_mutex_lock(&ws->bo_list_mtx);
    uint32_t rsrc_count = ws->bo_count;
-   uint32_t *rsrc_ids = NULL;
-   uint64_t *rsrc_sizes = NULL;
-   uint16_t *rsrc_flags = NULL;
-   CFTypeRef *rsrc_refs = NULL;
+   if (rsrc_count > ctx->rsrc_cap) {
+      uint32_t new_cap = MAX2(rsrc_count + 128u, ctx->rsrc_cap * 2u);
+      uint32_t *n_ids = realloc(ctx->rsrc_ids, new_cap * sizeof(uint32_t));
+      uint64_t *n_szs = realloc(ctx->rsrc_sizes, new_cap * sizeof(uint64_t));
+      uint16_t *n_fls = realloc(ctx->rsrc_flags, new_cap * sizeof(uint16_t));
+      CFTypeRef *n_refs = realloc(ctx->rsrc_refs, new_cap * sizeof(CFTypeRef));
+      if (!n_ids || !n_szs || !n_fls || !n_refs) {
+         if (n_ids) ctx->rsrc_ids = n_ids;
+         if (n_szs) ctx->rsrc_sizes = n_szs;
+         if (n_fls) ctx->rsrc_flags = n_fls;
+         if (n_refs) ctx->rsrc_refs = n_refs;
+         pthread_mutex_unlock(&ws->bo_list_mtx);
+         pthread_mutex_unlock(&ctx->submit_scratch_mtx);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      ctx->rsrc_ids = n_ids;
+      ctx->rsrc_sizes = n_szs;
+      ctx->rsrc_flags = n_fls;
+      ctx->rsrc_refs = n_refs;
+      ctx->rsrc_cap = new_cap;
+   }
+   uint32_t *rsrc_ids = ctx->rsrc_ids;
+   uint64_t *rsrc_sizes = ctx->rsrc_sizes;
+   uint16_t *rsrc_flags = ctx->rsrc_flags;
+   CFTypeRef *rsrc_refs = ctx->rsrc_refs;
    if (rsrc_count > 0) {
-      rsrc_ids = malloc(rsrc_count * sizeof(uint32_t));
-      rsrc_sizes = malloc(rsrc_count * sizeof(uint64_t));
-      rsrc_flags = malloc(rsrc_count * sizeof(uint16_t));
-      rsrc_refs = malloc(rsrc_count * sizeof(CFTypeRef));
       uint32_t idx = 0;
       list_for_each_entry(struct radv_ioaccel_bo, bo, &ws->bo_list, global_link) {
          bool is_ib = false;
@@ -525,12 +614,10 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       rsrc_count = idx;
    }
    pthread_mutex_unlock(&ws->bo_list_mtx);
+   uint64_t t_snap1 = perf ? cs_mono_ns() : 0;
 
    if (rsrc_count == 0) {
-      free(rsrc_ids);
-      free(rsrc_sizes);
-      free(rsrc_flags);
-      free(rsrc_refs);
+      pthread_mutex_unlock(&ctx->submit_scratch_mtx);
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
@@ -555,26 +642,26 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
 
    void *kcmd_va = NULL, *seg_va = NULL;
    uint32_t kcmd_sz = 0, seg_sz = 0, kcmd_id = 0, seg_id = 0;
+   bool kcmd_hit = false, seg_hit = false;
+   uint64_t t_sh0 = perf ? cs_mono_ns() : 0;
 
-   if (ws->api.shmem_new(ws->shared, kcmd_shmem_bytes, &kcmd_va, &kcmd_sz, &kcmd_id) != kIOReturnSuccess ||
-       ws->api.shmem_new(ws->shared, seg_shmem_bytes, &seg_va, &seg_sz, &seg_id) != kIOReturnSuccess) {
+   if (!radv_ioaccel_shmem_acquire(ws, kcmd_shmem_bytes, &kcmd_va, &kcmd_sz, &kcmd_id, &kcmd_hit) ||
+       !radv_ioaccel_shmem_acquire(ws, seg_shmem_bytes, &seg_va, &seg_sz, &seg_id, &seg_hit)) {
       if (kcmd_id)
-         ws->api.shmem_del(ws->shared, kcmd_id);
+         radv_ioaccel_shmem_release(ws, kcmd_id, kcmd_va, kcmd_sz);
       if (seg_id)
-         ws->api.shmem_del(ws->shared, seg_id);
-      free(rsrc_ids);
-      free(rsrc_sizes);
-      free(rsrc_flags);
+         radv_ioaccel_shmem_release(ws, seg_id, seg_va, seg_sz);
       for (uint32_t i = 0; i < rsrc_count; i++) {
          if (rsrc_refs[i])
             CFRelease(rsrc_refs[i]);
       }
-      free(rsrc_refs);
+      pthread_mutex_unlock(&ctx->submit_scratch_mtx);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   memset(kcmd_va, 0, kcmd_shmem_bytes);
-   memset(seg_va, 0, seg_shmem_bytes);
+   memset(kcmd_va, 0, MIN2(kcmd_needed + 64u, kcmd_sz));
+   memset(seg_va, 0, MIN2(seg_needed + 64u, seg_sz));
+   uint64_t t_sh1 = perf ? cs_mono_ns() : 0;
 
    uint8_t *kp = (uint8_t *)kcmd_va;
    uint8_t *sp = (uint8_t *)seg_va;
@@ -655,10 +742,6 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       soff += sizeof(*rg);
    }
 
-   free(rsrc_ids);
-   free(rsrc_sizes);
-   free(rsrc_flags);
-
    /* Optional Signal Event block */
    if (sig_ev_count > 0) {
       radv_ioaccel_seglist_hdr_t *sgh = (radv_ioaccel_seglist_hdr_t *)(sp + soff);
@@ -688,7 +771,11 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    payload->ctx = ctx;
    payload->ip = ip;
    payload->kcmd_id = kcmd_id;
+   payload->kcmd_va = kcmd_va;
+   payload->kcmd_sz = kcmd_sz;
    payload->seg_id = seg_id;
+   payload->seg_va = seg_va;
+   payload->seg_sz = seg_sz;
    payload->signal_count = cpu_sig_count;
    if (cpu_sig_count > 0) {
       payload->signal_states = malloc(cpu_sig_count * sizeof(*payload->signal_states));
@@ -730,8 +817,8 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       struct radv_ioaccel_ctx *c = payload->ctx;
       struct radv_ioaccel_winsys *cws = c->ws;
       enum amd_ip_type cip = payload->ip;
-      cws->api.shmem_del(cws->shared, payload->kcmd_id);
-      cws->api.shmem_del(cws->shared, payload->seg_id);
+      radv_ioaccel_shmem_release(cws, payload->kcmd_id, payload->kcmd_va, payload->kcmd_sz);
+      radv_ioaccel_shmem_release(cws, payload->seg_id, payload->seg_va, payload->seg_sz);
       free(payload);
 
       pthread_mutex_lock(&c->inflight_mtx);
@@ -758,18 +845,24 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    sub.cmds[0].notify_2 = (uint64_t)(uintptr_t)blk_comp;
 
    atomic_thread_fence(memory_order_seq_cst);
+   uint64_t t_cq0 = perf ? cs_mono_ns() : 0;
    IOReturn kr = ws->api.cq_submit(ctx->cq[ip], &sub);
+   uint64_t t_cq1 = perf ? cs_mono_ns() : 0;
    for (uint32_t i = 0; i < rsrc_count; i++) {
       if (rsrc_refs[i])
          CFRelease(rsrc_refs[i]);
    }
-   free(rsrc_refs);
+   pthread_mutex_unlock(&ctx->submit_scratch_mtx);
+   if (perf && kr == kIOReturnSuccess) {
+      cs_perf_record(rsrc_count, t_bp1 - t_bp0, t_snap1 - t_snap0,
+                     t_sh1 - t_sh0, t_cq1 - t_cq0, t_cq1 - t_all0, kcmd_hit && seg_hit);
+   }
    if (kr != kIOReturnSuccess) {
       fprintf(stderr, "radv-ioaccel: IOAccelCommandQueueSubmitCommandBuffers failed: 0x%x\n", kr);
       Block_release(blk_sched);
       Block_release(blk_comp);
-      ws->api.shmem_del(ws->shared, kcmd_id);
-      ws->api.shmem_del(ws->shared, seg_id);
+      radv_ioaccel_shmem_release(ws, kcmd_id, kcmd_va, kcmd_sz);
+      radv_ioaccel_shmem_release(ws, seg_id, seg_va, seg_sz);
       for (uint32_t i = 0; i < payload->signal_count; i++)
          radv_ioaccel_sync_state_unref(payload->signal_states[i]);
       free(payload->signal_states);

@@ -584,6 +584,144 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
    return VK_SUCCESS;
 }
 
+VkResult
+radv_ioaccel_winsys_import_iosurface(struct radeon_winsys *_ws,
+                                     uint32_t iosurface_id,
+                                     uint64_t alloc_size,
+                                     struct radeon_winsys_bo **out_bo)
+{
+   struct radv_ioaccel_winsys *ws = radv_ioaccel_winsys(_ws);
+   if (!ws || !iosurface_id || !alloc_size || !out_bo)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   radv_ioaccel_new_rsrc_args_t args;
+   memset(&args, 0, sizeof(args));
+   args.type = 0x82u; /* IOSurface-backed linear resource */
+   args.cache_mode = 0x00u;
+   args.plane_width = 1;
+   args.plane_height = 1;
+   args.plane_bpe = 1;
+   args.faces = 1;
+   args.mipmaps = 1;
+   args.samples = 0;
+   args.usage = 1;
+   args.flags = 0;
+   args.client_addr = (uint64_t)iosurface_id; /* +0x40: IOSurfaceID, +0x44..+0x4f: plane 0 */
+   args.amd_buf_flags = 0x1000u;
+
+   CFTypeRef ref = ws->api.res_create(ws->shared, &args, sizeof(args));
+   if (!ref) {
+      fprintf(stderr, "radv-ioaccel: IOAccelResourceCreate(IOSurface id=%u size=%llu) failed\n",
+              iosurface_id, (unsigned long long)alloc_size);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   uint64_t gpu_va = ws->api.res_gpuva(ref);
+   uint8_t *cshared = (uint8_t *)ws->api.res_cshared(ref, NULL);
+   uint32_t rsrc_id = cshared ? *(const uint32_t *)(cshared + 0x100) : 0;
+
+   if (!gpu_va || !rsrc_id) {
+      fprintf(stderr, "radv-ioaccel: imported IOSurface id=%u invalid attrs va=0x%llx rid=%u\n",
+              iosurface_id, (unsigned long long)gpu_va, rsrc_id);
+      CFRelease(ref);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   struct radv_ioaccel_bo *bo = calloc(1, sizeof(*bo));
+   if (!bo) {
+      CFRelease(ref);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   bo->base.va = gpu_va;
+   bo->base.size = alloc_size;
+   bo->base.is_local = false;
+   bo->base.vram_no_cpu_access = false;
+   bo->base.use_global_list = true;
+   bo->base.initial_domain = RADEON_DOMAIN_GTT;
+   bo->base.obj_id = rsrc_id;
+
+   bo->ref = ref;
+   bo->cpu_ptr = NULL;
+   bo->rsrc_id = rsrc_id;
+   bo->alloc_size = alloc_size;
+   bo->is_vram = false;
+   bo->vma_heap_id = RADV_IOACCEL_VMA_NONE;
+   bo->vma_addr = 0;
+   bo->vma_size = 0;
+
+   atomic_fetch_add(&ws->allocated_gtt, alloc_size);
+
+   pthread_mutex_lock(&ws->bo_list_mtx);
+   list_addtail(&bo->global_link, &ws->bo_list);
+   ws->bo_count++;
+   pthread_mutex_unlock(&ws->bo_list_mtx);
+
+   *out_bo = &bo->base;
+   return VK_SUCCESS;
+}
+
+bool
+radv_ioaccel_shmem_acquire(struct radv_ioaccel_winsys *ws, uint32_t min_bytes,
+                           void **out_va, uint32_t *out_size, uint32_t *out_id,
+                           bool *out_pool_hit)
+{
+   pthread_mutex_lock(&ws->shmem_pool_mtx);
+   int best_idx = -1;
+   uint32_t best_sz = UINT32_MAX;
+   uint32_t max_acceptable = min_bytes * 2u;
+   if (max_acceptable < min_bytes)
+      max_acceptable = UINT32_MAX;
+
+   for (uint32_t i = 0; i < ws->shmem_pool_count; i++) {
+      uint32_t sz = ws->shmem_pool[i].size;
+      if (sz >= min_bytes && sz <= max_acceptable && sz < best_sz) {
+         best_sz = sz;
+         best_idx = (int)i;
+         if (sz == min_bytes)
+            break;
+      }
+   }
+
+   if (best_idx >= 0) {
+      radv_ioaccel_shmem_entry_t e = ws->shmem_pool[best_idx];
+      ws->shmem_pool[best_idx] = ws->shmem_pool[--ws->shmem_pool_count];
+      pthread_mutex_unlock(&ws->shmem_pool_mtx);
+      *out_va = e.va;
+      *out_size = e.size;
+      *out_id = e.id;
+      if (out_pool_hit)
+         *out_pool_hit = true;
+      return true;
+   }
+   pthread_mutex_unlock(&ws->shmem_pool_mtx);
+
+   if (out_pool_hit)
+      *out_pool_hit = false;
+   return ws->api.shmem_new(ws->shared, min_bytes, out_va, out_size, out_id) == kIOReturnSuccess;
+}
+
+void
+radv_ioaccel_shmem_release(struct radv_ioaccel_winsys *ws, uint32_t id,
+                           void *va, uint32_t size)
+{
+   if (!id)
+      return;
+   if (va && size >= 4096u && size <= 256u * 1024u) {
+      pthread_mutex_lock(&ws->shmem_pool_mtx);
+      if (ws->shmem_pool_count < RADV_IOACCEL_SHMEM_POOL_MAX) {
+         ws->shmem_pool[ws->shmem_pool_count].id = id;
+         ws->shmem_pool[ws->shmem_pool_count].va = va;
+         ws->shmem_pool[ws->shmem_pool_count].size = size;
+         ws->shmem_pool_count++;
+         pthread_mutex_unlock(&ws->shmem_pool_mtx);
+         return;
+      }
+      pthread_mutex_unlock(&ws->shmem_pool_mtx);
+   }
+   ws->api.shmem_del(ws->shared, id);
+}
+
 static void
 radv_ioaccel_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
 {
@@ -757,6 +895,7 @@ radv_ioaccel_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prio
    ctx->ws = ws;
    pthread_mutex_init(&ctx->inflight_mtx, NULL);
    pthread_cond_init(&ctx->inflight_cond, NULL);
+   pthread_mutex_init(&ctx->submit_scratch_mtx, NULL);
 
    const enum amd_ip_type ips[] = {AMD_IP_GFX, AMD_IP_COMPUTE, AMD_IP_SDMA};
    const char *labels[] = {"com.accelvk.radv.gfx", "com.accelvk.radv.compute", "com.accelvk.radv.sdma"};
@@ -801,6 +940,11 @@ radv_ioaccel_ctx_destroy(struct radeon_winsys_ctx *_ctx)
       if (ctx->dq[ip])
          dispatch_release(ctx->dq[ip]);
    }
+   pthread_mutex_destroy(&ctx->submit_scratch_mtx);
+   free(ctx->rsrc_ids);
+   free(ctx->rsrc_sizes);
+   free(ctx->rsrc_flags);
+   free(ctx->rsrc_refs);
    pthread_cond_destroy(&ctx->inflight_cond);
    pthread_mutex_destroy(&ctx->inflight_mtx);
    free(ctx);
@@ -943,6 +1087,14 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
    radv_ioaccel_bo_wait_for_idle(_ws, NULL);
    radv_ioaccel_cs_fini_restore_ib(ws);
 
+   pthread_mutex_lock(&ws->shmem_pool_mtx);
+   for (uint32_t i = 0; i < ws->shmem_pool_count; i++) {
+      if (ws->shmem_pool[i].id)
+         ws->api.shmem_del(ws->shared, ws->shmem_pool[i].id);
+   }
+   ws->shmem_pool_count = 0;
+   pthread_mutex_unlock(&ws->shmem_pool_mtx);
+
    if (ws->shared)
       CFRelease(ws->shared);
    if (ws->dev)
@@ -951,6 +1103,7 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
       IOObjectRelease(ws->svc);
    radv_ioaccel_api_unload(&ws->api);
 
+   pthread_mutex_destroy(&ws->shmem_pool_mtx);
    pthread_cond_destroy(&ws->global_inflight_cond);
    pthread_mutex_destroy(&ws->global_inflight_mtx);
    util_vma_heap_finish(&ws->va_heap_64bit);
@@ -981,6 +1134,7 @@ radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys 
    ws->va_heap_64bit.alloc_high = false;
    pthread_mutex_init(&ws->global_inflight_mtx, NULL);
    pthread_cond_init(&ws->global_inflight_cond, NULL);
+   pthread_mutex_init(&ws->shmem_pool_mtx, NULL);
 
    if (!radv_ioaccel_api_load(&ws->api))
       goto fail;

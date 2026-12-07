@@ -196,6 +196,14 @@ struct radv_ioaccel_bo {
    struct list_head global_link;
 };
 
+#define RADV_IOACCEL_SHMEM_POOL_MAX 64u
+
+typedef struct {
+   uint32_t id;
+   void *va;
+   uint32_t size;
+} radv_ioaccel_shmem_entry_t;
+
 struct radv_ioaccel_winsys {
    struct radeon_winsys base;
    struct radeon_info info;
@@ -219,6 +227,11 @@ struct radv_ioaccel_winsys {
    pthread_cond_t global_inflight_cond;
    uint64_t global_inflight_count;
 
+   /* Reusable device shmem pool for kcmd/seg buffers (eliminates per-submit shmem_new/del traps) */
+   pthread_mutex_t shmem_pool_mtx;
+   radv_ioaccel_shmem_entry_t shmem_pool[RADV_IOACCEL_SHMEM_POOL_MAX];
+   uint32_t shmem_pool_count;
+
    /* Pre-recorded GFX10.3 postamble IB restoring shared-ring persistent registers for Metal/WindowServer */
    struct radv_ioaccel_bo *gfx_restore_ib;
    uint32_t gfx_restore_ib_cdw;
@@ -232,6 +245,14 @@ struct radv_ioaccel_ctx {
    pthread_mutex_t inflight_mtx;
    pthread_cond_t inflight_cond;
    uint64_t inflight_count[AMD_NUM_IP_TYPES];
+
+   /* Per-context reusable BO-snapshot arrays (eliminates 4x malloc/free per submit_ib_chunk) */
+   pthread_mutex_t submit_scratch_mtx;
+   uint32_t *rsrc_ids;
+   uint64_t *rsrc_sizes;
+   uint16_t *rsrc_flags;
+   CFTypeRef *rsrc_refs;
+   uint32_t rsrc_cap;
 };
 
 struct radv_ioaccel_sync_state {
@@ -286,5 +307,15 @@ bool radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, st
 void radv_ioaccel_cs_init_functions(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_cs_fini_restore_ib(struct radv_ioaccel_winsys *ws);
+
+VkResult radv_ioaccel_winsys_import_iosurface(struct radeon_winsys *_ws,
+                                              uint32_t iosurface_id,
+                                              uint64_t alloc_size,
+                                              struct radeon_winsys_bo **out_bo);
+bool radv_ioaccel_shmem_acquire(struct radv_ioaccel_winsys *ws, uint32_t min_bytes,
+                                void **out_va, uint32_t *out_size, uint32_t *out_id,
+                                bool *out_pool_hit);
+void radv_ioaccel_shmem_release(struct radv_ioaccel_winsys *ws, uint32_t id,
+                                void *va, uint32_t size);
 
 #endif /* RADV_IOACCEL_WINSYS_H */
