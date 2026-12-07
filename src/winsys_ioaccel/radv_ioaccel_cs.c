@@ -7,9 +7,13 @@
 #include "radv_ioaccel_winsys.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#define RADV_IOACCEL_MAX_GFX_INFLIGHT 6u
 
 #include "ac_cmdbuf_cp.h"
 #include "sid.h"
@@ -262,12 +266,14 @@ radv_ioaccel_cs_finalize(struct ac_cmdbuf *_cs)
          radv_ioaccel_cs_pad(_cs, 0);
       }
 
-      /* If previous owned IB in this CS has a chain slot, chain it to this new IB */
+      /* If previous owned IB in this CS has a chain slot, chain it to this new IB.
+       * On shared macOS GFX ring, always set PRE_ENA (bit 21) so WindowServer can preempt long chains.
+       */
       bool chained = false;
       if (cs->chain_ib && cs->num_ib_buffers > 0) {
          struct radv_ioaccel_ib *prev = &cs->ib_buffers[cs->num_ib_buffers - 1];
          if (prev->owned && prev->has_chain_slot && cs->base.cdw <= 0xFFFFFu) {
-            cs_patch_chain(prev, cs->ib_buffer->base.va, cs->base.cdw, false);
+            cs_patch_chain(prev, cs->ib_buffer->base.va, cs->base.cdw, cs->hw_ip == AMD_IP_GFX);
             chained = true;
          }
       }
@@ -323,7 +329,8 @@ radv_ioaccel_cs_chain(struct ac_cmdbuf *_cs, struct ac_cmdbuf *_next_cs, bool pr
          return false;
    }
 
-   cs_patch_chain(tail, head->va, head->cdw, pre_en);
+   /* On macOS shared GFX ring, force PRE_ENA (bit 21) on chained IB1 links to allow preemption */
+   cs_patch_chain(tail, head->va, head->cdw, pre_en || (cs->hw_ip == AMD_IP_GFX));
    cs->chained_to = next_cs;
    return true;
 }
@@ -469,6 +476,21 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
                 const uint64_t *cpu_sig_gens)
 {
    struct radv_ioaccel_winsys *ws = ctx->ws;
+
+   /* Backpressure on GFX queue (ip=0) so in-flight submissions never pile up and
+    * starve WindowServer preemption or trip Apple's 6-second watchdog.
+    */
+   if (ip == AMD_IP_GFX) {
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_sec += 2;
+      pthread_mutex_lock(&ctx->inflight_mtx);
+      while (ctx->inflight_count[AMD_IP_GFX] >= RADV_IOACCEL_MAX_GFX_INFLIGHT) {
+         if (pthread_cond_timedwait(&ctx->inflight_cond, &ctx->inflight_mtx, &ts) == ETIMEDOUT)
+            break;
+      }
+      pthread_mutex_unlock(&ctx->inflight_mtx);
+   }
 
    /* Snapshot all live BOs under bo_list_mtx and CFRetain their IOAccelResource refs
     * until cq_submit returns so concurrent buffer_destroy on another thread cannot
@@ -715,8 +737,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       pthread_mutex_lock(&c->inflight_mtx);
       if (c->inflight_count[cip] > 0)
          c->inflight_count[cip]--;
-      if (c->inflight_count[cip] == 0)
-         pthread_cond_broadcast(&c->inflight_cond);
+      pthread_cond_broadcast(&c->inflight_cond);
       pthread_mutex_unlock(&c->inflight_mtx);
 
       pthread_mutex_lock(&cws->global_inflight_mtx);
@@ -758,8 +779,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       pthread_mutex_lock(&ctx->inflight_mtx);
       if (ctx->inflight_count[ip] > 0)
          ctx->inflight_count[ip]--;
-      if (ctx->inflight_count[ip] == 0)
-         pthread_cond_broadcast(&ctx->inflight_cond);
+      pthread_cond_broadcast(&ctx->inflight_cond);
       pthread_mutex_unlock(&ctx->inflight_mtx);
 
       pthread_mutex_lock(&ws->global_inflight_mtx);
@@ -885,14 +905,32 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       }
    }
 
-   /* Submit same-channel IBs atomically in one cq_submit (up to 12 top-level IB1s;
-    * with IB1 CHAIN=1 enabled, GFX/Compute frames collapse to <= 3 top-level IB1s).
+   /* Append pre-recorded GFX10.3 Apple/Metal state-restore postamble IB at the tail of every
+    * GFX submission so shared [00] HWChannel: GFX never leaks RADV-dirty persistent registers
+    * (e.g. SPI_INTERP_CONTROL_0, TA_BC_BASE_ADDR, VGT_SHADER_STAGES_EN) into WindowServer.
+    */
+   if (ip == AMD_IP_GFX && num_ibs > 0 && ws->gfx_restore_ib &&
+       ibs[num_ibs - 1].channel_idx == RADV_IOACCEL_CHANNEL_GFX) {
+      if (num_ibs == cap_ibs) {
+         unsigned nc = MAX2(8u, cap_ibs * 2u);
+         ibs = realloc(ibs, nc * sizeof(*ibs));
+         cap_ibs = nc;
+      }
+      ibs[num_ibs].channel_idx = RADV_IOACCEL_CHANNEL_GFX;
+      ibs[num_ibs].va = ws->gfx_restore_ib->base.va;
+      ibs[num_ibs].cdw = ws->gfx_restore_ib_cdw;
+      ibs[num_ibs].rsrc_id = ws->gfx_restore_ib->rsrc_id;
+      num_ibs++;
+   }
+
+   /* Submit same-channel IBs atomically in one cq_submit (up to 16 top-level IB1s;
+    * with IB1 CHAIN=1 enabled, GFX/Compute frames collapse to <= 4 top-level IB1s).
     */
    VkResult res = VK_SUCCESS;
    for (unsigned off = 0; off < num_ibs; ) {
       uint32_t ch = ibs[off].channel_idx;
       unsigned cnt = 1;
-      while (cnt < 12 && off + cnt < num_ibs && ibs[off + cnt].channel_idx == ch)
+      while (cnt < 16 && off + cnt < num_ibs && ibs[off + cnt].channel_idx == ch)
          cnt++;
 
       bool is_first = (off == 0);
@@ -920,6 +958,125 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    free(cpu_sig_gens);
    free(ibs);
    return res;
+}
+
+static inline void
+emit_restore_ctx1(uint32_t *buf, uint32_t *cdw, uint32_t reg, uint32_t val)
+{
+   buf[(*cdw)++] = PKT3(PKT3_SET_CONTEXT_REG, 1, 0);
+   buf[(*cdw)++] = (reg - SI_CONTEXT_REG_OFFSET) >> 2;
+   buf[(*cdw)++] = val;
+}
+
+static inline void
+emit_restore_ctx2(uint32_t *buf, uint32_t *cdw, uint32_t reg, uint32_t v0, uint32_t v1)
+{
+   buf[(*cdw)++] = PKT3(PKT3_SET_CONTEXT_REG, 2, 0);
+   buf[(*cdw)++] = (reg - SI_CONTEXT_REG_OFFSET) >> 2;
+   buf[(*cdw)++] = v0;
+   buf[(*cdw)++] = v1;
+}
+
+static inline void
+emit_restore_sh1(uint32_t *buf, uint32_t *cdw, uint32_t reg, uint32_t val)
+{
+   buf[(*cdw)++] = PKT3(PKT3_SET_SH_REG, 1, 0);
+   buf[(*cdw)++] = (reg - SI_SH_REG_OFFSET) >> 2;
+   buf[(*cdw)++] = val;
+}
+
+static inline void
+emit_restore_ucfg1(uint32_t *buf, uint32_t *cdw, uint32_t reg, uint32_t val)
+{
+   buf[(*cdw)++] = PKT3(PKT3_SET_UCONFIG_REG, 1, 0);
+   buf[(*cdw)++] = (reg - CIK_UCONFIG_REG_OFFSET) >> 2;
+   buf[(*cdw)++] = val;
+}
+
+void
+radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws)
+{
+   struct radeon_winsys_bo *rbo = NULL;
+   VkResult res = ws->base.buffer_create(&ws->base, 4096u, 256u, RADEON_DOMAIN_GTT,
+                                         RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
+                                         RADEON_FLAG_32BIT,
+                                         RADV_BO_PRIORITY_CS, 0, &rbo);
+   if (res != VK_SUCCESS || !rbo)
+      return;
+
+   struct radv_ioaccel_bo *bo = radv_ioaccel_bo(rbo);
+   uint32_t *buf = (uint32_t *)bo->cpu_ptr;
+   if (!buf) {
+      ws->base.buffer_destroy(&ws->base, rbo);
+      return;
+   }
+
+   uint32_t cdw = 0;
+
+   /* Drain RADV pixel and compute waves before restoring shared GFX ring registers */
+   buf[cdw++] = PKT3(PKT3_EVENT_WRITE, 0, 0);
+   buf[cdw++] = EVENT_TYPE(V_028A90_PS_PARTIAL_FLUSH) | EVENT_INDEX(4);
+   buf[cdw++] = PKT3(PKT3_EVENT_WRITE, 0, 0);
+   buf[cdw++] = EVENT_TYPE(V_028A90_CS_PARTIAL_FLUSH) | EVENT_INDEX(4);
+
+   /* Restore persistent GFX10.3 context registers that RADV modifies (in gfx_init or draws)
+    * but AMDRadeonX6000MTLDriver RenderEncoder/Pipeline/Blt paths do not re-emit per pass.
+    * NOTE: TA_BC_BASE_ADDR/_HI are intentionally NOT touched (skipped in ac_cmdbuf.c on __APPLE__)
+    * so Metal's one-time border-color table pointer is preserved intact.
+    */
+   emit_restore_ctx1(buf, &cdw, R_028000_DB_RENDER_CONTROL, 0x00000000u);
+   emit_restore_ctx2(buf, &cdw, R_028020_DB_DEPTH_BOUNDS_MIN, 0x00000000u, 0x3F800000u); /* 0.0f, 1.0f */
+   emit_restore_ctx1(buf, &cdw, R_028038_DB_DFSM_CONTROL, 0x00000002u); /* PUNCHOUT_MODE(FORCE_OFF) */
+   emit_restore_ctx1(buf, &cdw, R_028064_DB_VRS_OVERRIDE_CNTL, 0x00000000u);
+   emit_restore_ctx1(buf, &cdw, R_028234_PA_SU_HARDWARE_SCREEN_OFFSET, 0x00000000u);
+   emit_restore_ctx1(buf, &cdw, R_028424_CB_DCC_CONTROL, 0x00000000u);
+   emit_restore_ctx1(buf, &cdw, R_0286D4_SPI_INTERP_CONTROL_0, 0x00000000u);
+   emit_restore_ctx1(buf, &cdw, R_028828_PA_SU_LINE_STIPPLE_SCALE, 0x00000000u);
+   emit_restore_ctx1(buf, &cdw, R_02882C_PA_SU_PRIM_FILTER_CNTL, 0x00000000u);
+   emit_restore_ctx1(buf, &cdw, R_028A0C_PA_SC_LINE_STIPPLE, 0x00000000u);
+   emit_restore_ctx2(buf, &cdw, R_028A40_VGT_GS_MODE, 0x00000000u, 0x00000000u); /* + VGT_GS_ONCHIP_CNTL */
+   emit_restore_ctx1(buf, &cdw, R_028A94_VGT_MULTI_PRIM_IB_RESET_EN, 0x00000000u);
+   emit_restore_ctx2(buf, &cdw, R_028AA0_VGT_INSTANCE_STEP_RATE_0, 0x00000001u, 0x00000001u);
+   emit_restore_ctx1(buf, &cdw, R_028B54_VGT_SHADER_STAGES_EN, 0x00000000u);
+   emit_restore_ctx2(buf, &cdw, R_028B94_VGT_STRMOUT_CONFIG, 0x00000000u, 0x00000000u);
+   emit_restore_ctx2(buf, &cdw, R_028BD4_PA_SC_CENTROID_PRIORITY_0, 0x00000000u, 0x00000000u);
+   emit_restore_ctx1(buf, &cdw, R_028BDC_PA_SC_LINE_CNTL, 0x00000000u);
+   emit_restore_ctx1(buf, &cdw, R_028C40_PA_SC_SHADER_CONTROL, 0x00000000u);
+   emit_restore_ctx2(buf, &cdw, R_028C58_VGT_VERTEX_REUSE_BLOCK_CNTL, 0x0000000Eu, 0x00000010u);
+
+   /* Restore SH registers modified by RADV dynamic pipeline/compute binds */
+   emit_restore_sh1(buf, &cdw, R_00B004_SPI_SHADER_PGM_RSRC4_PS, 0x0000FFFFu);
+   emit_restore_sh1(buf, &cdw, R_00B118_SPI_SHADER_PGM_RSRC3_VS, 0x003FFFFFu);
+   emit_restore_sh1(buf, &cdw, R_00B204_SPI_SHADER_PGM_RSRC4_GS, 0x0000FFFFu);
+   emit_restore_sh1(buf, &cdw, R_00B21C_SPI_SHADER_PGM_RSRC3_GS, 0x003FFFFFu);
+   buf[cdw++] = PKT3(PKT3_SET_SH_REG, 3, 0);
+   buf[cdw++] = (R_00B810_COMPUTE_START_X - SI_SH_REG_OFFSET) >> 2;
+   buf[cdw++] = 0x00000000u;
+   buf[cdw++] = 0x00000000u;
+   buf[cdw++] = 0x00000000u;
+   emit_restore_sh1(buf, &cdw, R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE, 0x00000000u);
+
+   /* Restore UCONFIG registers modified by RADV draws / NGG */
+   emit_restore_ucfg1(buf, &cdw, R_030968_VGT_INSTANCE_BASE_ID, 0x00000000u);
+   emit_restore_ucfg1(buf, &cdw, R_030980_GE_PC_ALLOC, 0x00000000u);
+   emit_restore_ucfg1(buf, &cdw, R_030988_GE_USER_VGPR_EN, 0x00000000u);
+
+   /* Pad to 64-byte (16-DW) boundary */
+   while (cdw & 0xfu)
+      buf[cdw++] = PKT3_NOP_PAD;
+
+   ws->gfx_restore_ib = bo;
+   ws->gfx_restore_ib_cdw = cdw;
+}
+
+void
+radv_ioaccel_cs_fini_restore_ib(struct radv_ioaccel_winsys *ws)
+{
+   if (ws->gfx_restore_ib) {
+      ws->base.buffer_destroy(&ws->base, &ws->gfx_restore_ib->base);
+      ws->gfx_restore_ib = NULL;
+      ws->gfx_restore_ib_cdw = 0;
+   }
 }
 
 void

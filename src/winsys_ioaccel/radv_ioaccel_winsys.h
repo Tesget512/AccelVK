@@ -218,6 +218,10 @@ struct radv_ioaccel_winsys {
    pthread_mutex_t global_inflight_mtx;
    pthread_cond_t global_inflight_cond;
    uint64_t global_inflight_count;
+
+   /* Pre-recorded GFX10.3 postamble IB restoring shared-ring persistent registers for Metal/WindowServer */
+   struct radv_ioaccel_bo *gfx_restore_ib;
+   uint32_t gfx_restore_ib_cdw;
 };
 
 struct radv_ioaccel_ctx {
@@ -280,5 +284,7 @@ void radv_ioaccel_sync_state_signal_gpu_complete(struct radv_ioaccel_sync_state 
 bool radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, struct radv_ioaccel_winsys *ws);
 
 void radv_ioaccel_cs_init_functions(struct radv_ioaccel_winsys *ws);
+void radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws);
+void radv_ioaccel_cs_fini_restore_ib(struct radv_ioaccel_winsys *ws);
 
 #endif /* RADV_IOACCEL_WINSYS_H */

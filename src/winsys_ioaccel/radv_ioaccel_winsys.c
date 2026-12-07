@@ -362,6 +362,10 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    info->has_sparse_image_standard_3d = false;
    info->has_sparse_unaligned_mip_size = false;
    info->has_kernelq_reg_shadowing = false;
+   /* Shared macOS [00] HWChannel: GFX has no kernel context shadow restore across VMIDs;
+    * never emit PKT3_CLEAR_STATE so we do not wipe WindowServer/Metal persistent registers.
+    */
+   info->has_clear_state = false;
    info->kernel_has_modifiers = false;
 
    ac_fill_bug_info(info);
@@ -934,6 +938,7 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
       return;
 
    radv_ioaccel_bo_wait_for_idle(_ws, NULL);
+   radv_ioaccel_cs_fini_restore_ib(ws);
 
    if (ws->shared)
       CFRelease(ws->shared);
@@ -1019,6 +1024,7 @@ radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys 
    ws->base.unreserve_vmid = radv_ioaccel_unreserve_vmid;
 
    radv_ioaccel_cs_init_functions(ws);
+   radv_ioaccel_cs_init_restore_ib(ws);
 
    *out_ws = &ws->base;
    return VK_SUCCESS;

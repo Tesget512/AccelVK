@@ -40,6 +40,7 @@
 #include "vulkan/vk_icd.h"
 
 #define RADV_MACOS_WSI_MAX_IMAGES 8u
+#define RADV_MACOS_WSI_IOSURFACE_POOL 6u
 #define RADV_MACOS_WSI_FENCE_TIMEOUT_NS (5ULL * 1000000000ULL)
 
 struct radv_macos_surface {
@@ -54,7 +55,6 @@ struct radv_macos_swapchain_image {
    VkBuffer readback_buf;
    VkDeviceMemory readback_mem;
    void *readback_ptr;
-   IOSurfaceRef iosurface;
    VkCommandPool cmd_pool;
    VkCommandBuffer copy_cmd;
    VkFence copy_fence;
@@ -108,6 +108,10 @@ struct radv_macos_swapchain {
    bool needs_rb_swap;
    bool is_a2b10g10r10;
    struct radv_macos_swapchain_image images[RADV_MACOS_WSI_MAX_IMAGES];
+   IOSurfaceRef iosurface_pool[RADV_MACOS_WSI_IOSURFACE_POOL];
+   uint32_t iosurface_pool_count;
+   uint32_t next_pool_idx;
+   IOSurfaceRef last_presented_surf;
 
    /* Optional zero-overhead telemetry / lossless frame dump (env-gated) */
    uint32_t sc_id;
@@ -404,8 +408,6 @@ destroy_swapchain_image(struct radv_device *device, struct radv_macos_swapchain_
       disp->DestroyFence(vk_dev, img->copy_fence, NULL);
    if (img->cmd_pool != VK_NULL_HANDLE)
       disp->DestroyCommandPool(vk_dev, img->cmd_pool, NULL);
-   if (img->iosurface)
-      CFRelease(img->iosurface);
    if (img->readback_mem != VK_NULL_HANDLE) {
       if (img->readback_ptr)
          disp->UnmapMemory(vk_dev, img->readback_mem);
@@ -558,6 +560,20 @@ radv_CreateSwapchainKHR(VkDevice _device,
    const VkImageFormatListCreateInfo *fmt_list =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
 
+   VkResult result = VK_SUCCESS;
+
+   /* Decoupled IOSurface presentation pool (6 buffers) to avoid CPU-write vs WindowServer scanout races */
+   sc->iosurface_pool_count = RADV_MACOS_WSI_IOSURFACE_POOL;
+   sc->next_pool_idx = 0;
+   sc->last_presented_surf = NULL;
+   for (uint32_t i = 0; i < sc->iosurface_pool_count; i++) {
+      sc->iosurface_pool[i] = create_bgra_iosurface(sc->extent.width, sc->extent.height, sc->stride);
+      if (!sc->iosurface_pool[i]) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+   }
+
    uint32_t gfx_qf = 0;
    for (uint32_t i = 0; i < pdev->num_queues; i++) {
       if (pdev->vk_queue_to_radv[i] == RADV_QUEUE_GENERAL) {
@@ -566,7 +582,6 @@ radv_CreateSwapchainKHR(VkDevice _device,
       }
    }
 
-   VkResult result = VK_SUCCESS;
    for (uint32_t i = 0; i < sc->image_count; i++) {
       struct radv_macos_swapchain_image *img = &sc->images[i];
 
@@ -649,14 +664,7 @@ radv_CreateSwapchainKHR(VkDevice _device,
       if (result != VK_SUCCESS)
          goto fail;
 
-      /* 3. Linear BGRA8 IOSurface for zero-Metal CALayer presentation */
-      img->iosurface = create_bgra_iosurface(sc->extent.width, sc->extent.height, sc->stride);
-      if (!img->iosurface) {
-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
-         goto fail;
-      }
-
-      /* 4. Pre-recorded present copy command buffer (PRESENT_SRC -> TRANSFER_SRC -> copy -> PRESENT_SRC) */
+      /* 3. Pre-recorded present copy command buffer (PRESENT_SRC -> TRANSFER_SRC -> copy -> PRESENT_SRC) */
       VkCommandPoolCreateInfo cpci = {
          .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
          .queueFamilyIndex = gfx_qf,
@@ -743,6 +751,12 @@ radv_CreateSwapchainKHR(VkDevice _device,
 fail:
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
+   for (uint32_t i = 0; i < RADV_MACOS_WSI_IOSURFACE_POOL; i++) {
+      if (sc->iosurface_pool[i]) {
+         CFRelease(sc->iosurface_pool[i]);
+         sc->iosurface_pool[i] = NULL;
+      }
+   }
    if (sc->present_box) {
       pthread_mutex_lock(&sc->present_box->mtx);
       sc->present_box->destroyed = true;
@@ -798,6 +812,12 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
    detach_content_layer(sc->content_layer);
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
+   for (uint32_t i = 0; i < RADV_MACOS_WSI_IOSURFACE_POOL; i++) {
+      if (sc->iosurface_pool[i]) {
+         CFRelease(sc->iosurface_pool[i]);
+         sc->iosurface_pool[i] = NULL;
+      }
+   }
    if (sc->content_layer)
       CFRelease((CFTypeRef)sc->content_layer);
    if (sc->parent_layer)
@@ -938,9 +958,42 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          continue;
       }
 
-      /* 2. Copy linear buffer into BGRA8 IOSurface */
-      IOSurfaceLock(img->iosurface, 0, NULL);
-      uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(img->iosurface);
+      /* 2. Pick a free IOSurface from decoupled pool (!IOSurfaceIsInUse and not pending/active)
+       *    so CPU writes never race with WindowServer scanout/compositing.
+       */
+      IOSurfaceRef target_surf = NULL;
+      for (int attempt = 0; attempt < 32 && !target_surf; attempt++) {
+         IOSurfaceRef pending = NULL;
+         if (sc->present_box) {
+            pthread_mutex_lock(&sc->present_box->mtx);
+            pending = sc->present_box->pending_surf;
+            pthread_mutex_unlock(&sc->present_box->mtx);
+         }
+         pthread_mutex_lock(&sc->lock);
+         for (uint32_t k = 0; k < sc->iosurface_pool_count; k++) {
+            uint32_t pool_idx = (sc->next_pool_idx + k) % sc->iosurface_pool_count;
+            IOSurfaceRef cand = sc->iosurface_pool[pool_idx];
+            if (cand && cand != pending && cand != sc->last_presented_surf && !IOSurfaceIsInUse(cand)) {
+               target_surf = cand;
+               sc->next_pool_idx = (pool_idx + 1u) % sc->iosurface_pool_count;
+               break;
+            }
+         }
+         pthread_mutex_unlock(&sc->lock);
+         if (!target_surf)
+            usleep(500);
+      }
+      if (!target_surf) {
+         pthread_mutex_lock(&sc->lock);
+         uint32_t pool_idx = sc->next_pool_idx;
+         sc->next_pool_idx = (pool_idx + 1u) % sc->iosurface_pool_count;
+         target_surf = sc->iosurface_pool[pool_idx];
+         pthread_mutex_unlock(&sc->lock);
+      }
+
+      /* Copy linear buffer into selected free BGRA8 IOSurface */
+      IOSurfaceLock(target_surf, 0, NULL);
+      uint8_t *dst = (uint8_t *)IOSurfaceGetBaseAddress(target_surf);
       const uint8_t *src = (const uint8_t *)img->readback_ptr;
       size_t total_bytes = (size_t)sc->stride * sc->extent.height;
       if (sc->is_a2b10g10r10) {
@@ -1046,7 +1099,11 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             fclose(fp);
          }
       }
-      IOSurfaceUnlock(img->iosurface, 0, NULL);
+      IOSurfaceUnlock(target_surf, 0, NULL);
+
+      pthread_mutex_lock(&sc->lock);
+      sc->last_presented_surf = target_surf;
+      pthread_mutex_unlock(&sc->lock);
 
       /* 3. Update private plain CALayer sublayer with coalesced main-thread CATransaction */
       @autoreleasepool {
@@ -1057,7 +1114,7 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             [CATransaction setDisableActions:YES];
             if (parent)
                sub.frame = parent.bounds;
-            sub.contents = (id)img->iosurface;
+            sub.contents = (id)target_surf;
             [CATransaction commit];
          } else {
             struct radv_macos_present_box *box = sc->present_box;
@@ -1066,7 +1123,7 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             if (!box->destroyed) {
                if (box->pending_surf)
                   CFRelease(box->pending_surf);
-               box->pending_surf = img->iosurface;
+               box->pending_surf = target_surf;
                CFRetain(box->pending_surf);
                if (!box->scheduled) {
                   box->scheduled = true;
