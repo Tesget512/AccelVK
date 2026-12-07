@@ -1420,8 +1420,6 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          .pCommandBuffers = &img->blit_cmds[chosen_pool],
       };
       VkResult res = disp->QueueSubmit(_queue, 1, &si, slot->blit_fence);
-      if (res == VK_SUCCESS && device->ws)
-         radv_ioaccel_winsys_flush_all(radv_ioaccel_winsys(device->ws), RADV_IOACCEL_FLUSH_PRESENT);
       if (res != VK_SUCCESS) {
          fprintf(stderr, "radv-wsi-macos: present blit QueueSubmit failed: VkResult=%d\n", (int)res);
          pthread_mutex_lock(&sc->lock);

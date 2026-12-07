@@ -423,8 +423,15 @@ radv_ioaccel_cs_annotate(struct ac_cmdbuf *cs, const char *marker)
 
 /* Submission helper: collect all IBs from preamble/main/postamble CS arrays */
 
+struct submit_ib_desc {
+   uint32_t channel_idx;
+   uint64_t va;
+   uint32_t cdw;
+   uint32_t rsrc_id;
+};
+
 static void
-append_cs_list(struct ac_cmdbuf **list, unsigned count, struct radv_ioaccel_ib_desc **out_ibs,
+append_cs_list(struct ac_cmdbuf **list, unsigned count, struct submit_ib_desc **out_ibs,
                unsigned *out_num, unsigned *out_cap)
 {
    for (unsigned i = 0; i < count; i++) {
@@ -448,17 +455,6 @@ append_cs_list(struct ac_cmdbuf **list, unsigned count, struct radv_ioaccel_ib_d
          (*out_num)++;
       }
    }
-}
-
-static bool
-cs_coalesce_enabled(void)
-{
-   static int cached = -1;
-   if (cached < 0) {
-      const char *e = getenv("ACCELVK_NO_COALESCE");
-      cached = (e && e[0] == '1') ? 0 : 1;
-   }
-   return cached == 1;
 }
 
 struct submit_completion_payload {
@@ -492,94 +488,6 @@ cs_mono_ns(void)
    struct timespec ts;
    clock_gettime(CLOCK_MONOTONIC, &ts);
    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static void
-cs_perf_record_submit_profile(enum amd_ip_type ip, bool is_empty_sync, uint32_t ib_count,
-                              bool has_preamble, bool has_ext_wait, int8_t ext_wait_src_ip,
-                              bool has_same_ip_wait)
-{
-   static pthread_mutex_t smtx = PTHREAD_MUTEX_INITIALIZER;
-   static uint64_t last_ns = 0, total = 0;
-   static uint64_t ip_cnt[AMD_NUM_IP_TYPES] = { 0 };
-   static uint64_t same_ip_no_ext = 0, same_ip_ext = 0, pingpong = 0;
-   static uint64_t no_ext_wait = 0, ext_wait_cnt = 0, same_wait_cnt = 0;
-   static uint64_t gfx_wait_comp = 0, comp_wait_gfx = 0, wait_sdma = 0;
-   static uint64_t ib_sum = 0, preamble_cnt = 0, empty_cnt = 0;
-   static int8_t prev_ip = -1;
-
-   uint64_t now = cs_mono_ns();
-   pthread_mutex_lock(&smtx);
-   if (last_ns == 0)
-      last_ns = now;
-   total++;
-   if ((unsigned)ip < AMD_NUM_IP_TYPES)
-      ip_cnt[ip]++;
-   if (is_empty_sync)
-      empty_cnt++;
-   ib_sum += ib_count;
-   if (has_preamble)
-      preamble_cnt++;
-   if (has_ext_wait) {
-      ext_wait_cnt++;
-      if (ip == AMD_IP_GFX && ext_wait_src_ip == AMD_IP_COMPUTE)
-         gfx_wait_comp++;
-      else if (ip == AMD_IP_COMPUTE && ext_wait_src_ip == AMD_IP_GFX)
-         comp_wait_gfx++;
-      else if (ext_wait_src_ip == AMD_IP_SDMA)
-         wait_sdma++;
-   } else {
-      no_ext_wait++;
-   }
-   if (has_same_ip_wait)
-      same_wait_cnt++;
-
-   if (prev_ip >= 0) {
-      if (prev_ip == (int8_t)ip) {
-         if (has_ext_wait)
-            same_ip_ext++;
-         else
-            same_ip_no_ext++;
-      } else {
-         pingpong++;
-      }
-   }
-   prev_ip = (int8_t)ip;
-
-   double win = (double)(now - last_ns) / 1e9;
-   if (win >= 2.0 && total > 0) {
-      uint64_t trans = same_ip_no_ext + same_ip_ext + pingpong;
-      double tden = trans ? (double)trans : 1.0;
-      fprintf(stderr,
-              "radv-prof-6d1: total/s=%.1f gfx/s=%.1f comp/s=%.1f sdma/s=%.1f empty/s=%.1f | "
-              "same_ip_mergeable=%.1f%% same_ip_ext=%.1f%% pingpong=%.1f%% | "
-              "no_ext_wait=%.1f%% ext_wait=%.1f%% (G<-C=%.1f/s C<-G=%.1f/s <-S=%.1f/s same_w=%.1f/s) "
-              "avg_ibs=%.2f pream=%.0f%%\n",
-              (double)total / win,
-              (double)ip_cnt[AMD_IP_GFX] / win,
-              (double)ip_cnt[AMD_IP_COMPUTE] / win,
-              (double)ip_cnt[AMD_IP_SDMA] / win,
-              (double)empty_cnt / win,
-              (double)same_ip_no_ext * 100.0 / tden,
-              (double)same_ip_ext * 100.0 / tden,
-              (double)pingpong * 100.0 / tden,
-              (double)no_ext_wait * 100.0 / (double)total,
-              (double)ext_wait_cnt * 100.0 / (double)total,
-              (double)gfx_wait_comp / win,
-              (double)comp_wait_gfx / win,
-              (double)wait_sdma / win,
-              (double)same_wait_cnt / win,
-              (double)ib_sum / (double)total,
-              (double)preamble_cnt * 100.0 / (double)total);
-      last_ns = now;
-      total = 0;
-      memset(ip_cnt, 0, sizeof(ip_cnt));
-      same_ip_no_ext = same_ip_ext = pingpong = 0;
-      no_ext_wait = ext_wait_cnt = same_wait_cnt = 0;
-      gfx_wait_comp = comp_wait_gfx = wait_sdma = 0;
-      ib_sum = preamble_cnt = empty_cnt = 0;
-   }
-   pthread_mutex_unlock(&smtx);
 }
 
 static void
@@ -631,54 +539,13 @@ cs_perf_record(uint32_t rsrc_count, uint64_t bp_ns, uint64_t snap_ns, uint64_t s
    pthread_mutex_unlock(&pmtx);
 }
 
-static void
-cs_perf_record_coalesce(uint32_t logical_submits, uint32_t ib_count,
-                        enum radv_ioaccel_flush_reason reason)
-{
-   static pthread_mutex_t cmtx = PTHREAD_MUTEX_INITIALIZER;
-   static uint64_t last_ns = 0, logical_sum = 0, cq_sum = 0, ib_sum = 0;
-   static uint64_t reasons[RADV_IOACCEL_FLUSH_NUM_REASONS] = { 0 };
-
-   uint64_t now = cs_mono_ns();
-   pthread_mutex_lock(&cmtx);
-   if (last_ns == 0)
-      last_ns = now;
-   logical_sum += logical_submits;
-   cq_sum++;
-   ib_sum += ib_count;
-   if ((unsigned)reason < RADV_IOACCEL_FLUSH_NUM_REASONS)
-      reasons[reason]++;
-   double win = (double)(now - last_ns) / 1e9;
-   if (win >= 2.0 && cq_sum > 0) {
-      fprintf(stderr,
-              "radv-perf-coal: logical/s=%.1f cq/s=%.1f ratio=%.2fx avg_ibs=%.2f | "
-              "flushes: lim=%llu ext=%llu xq=%llu cpu=%llu pres=%llu idle=%llu buf=%llu imm=%llu\n",
-              (double)logical_sum / win,
-              (double)cq_sum / win,
-              (double)logical_sum / (double)cq_sum,
-              (double)ib_sum / (double)cq_sum,
-              (unsigned long long)reasons[RADV_IOACCEL_FLUSH_LIMIT],
-              (unsigned long long)reasons[RADV_IOACCEL_FLUSH_EXT_WAIT],
-              (unsigned long long)reasons[RADV_IOACCEL_FLUSH_CROSS_Q],
-              (unsigned long long)reasons[RADV_IOACCEL_FLUSH_CPU_WAIT],
-              (unsigned long long)reasons[RADV_IOACCEL_FLUSH_PRESENT],
-              (unsigned long long)reasons[RADV_IOACCEL_FLUSH_IDLE],
-              (unsigned long long)reasons[RADV_IOACCEL_FLUSH_BUF_DESTROY],
-              (unsigned long long)reasons[RADV_IOACCEL_FLUSH_IMMEDIATE]);
-      last_ns = now;
-      logical_sum = cq_sum = ib_sum = 0;
-      memset(reasons, 0, sizeof(reasons));
-   }
-   pthread_mutex_unlock(&cmtx);
-}
-
 static VkResult
 submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
-                const struct radv_ioaccel_ib_desc *ibs, uint32_t ib_count,
+                const struct submit_ib_desc *ibs, uint32_t ib_count,
                 uint32_t wait_ev_count, const radv_ioaccel_mtlevent_t *wait_evs, const uint64_t *wait_vals,
                 uint32_t sig_ev_count, const radv_ioaccel_mtlevent_t *sig_evs, const uint64_t *sig_vals,
                 uint32_t cpu_sig_count, struct radv_ioaccel_sync_state **cpu_sig_states,
-                const uint64_t *cpu_sig_gens, bool is_nop_sync, bool was_deferred)
+                const uint64_t *cpu_sig_gens, bool is_nop_sync)
 {
    struct radv_ioaccel_winsys *ws = ctx->ws;
    bool perf = cs_perf_enabled();
@@ -997,15 +864,6 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    }
    pthread_mutex_unlock(&ctx->submit_scratch_mtx);
    for (uint32_t i = 0; i < cpu_sig_count; i++) {
-      if (was_deferred) {
-         pthread_mutex_lock(&cpu_sig_states[i]->mtx);
-         if (cpu_sig_states[i]->deferred_unflushed > 0)
-            cpu_sig_states[i]->deferred_unflushed--;
-         if (kr == kIOReturnSuccess && cpu_sig_states[i]->is_timeline &&
-             cpu_sig_gens[i] > cpu_sig_states[i]->flushed_pending_value)
-            cpu_sig_states[i]->flushed_pending_value = cpu_sig_gens[i];
-         pthread_mutex_unlock(&cpu_sig_states[i]->mtx);
-      }
       if (kr == kIOReturnSuccess)
          radv_ioaccel_sync_state_mark_pending(cpu_sig_states[i], cpu_sig_gens[i]);
       radv_ioaccel_sync_state_unref(cpu_sig_states[i]);
@@ -1044,228 +902,6 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    return VK_SUCCESS;
 }
 
-static bool
-batch_reserve_ibs(struct radv_ioaccel_pending_batch *b, uint32_t add)
-{
-   if (b->ib_count + add <= b->ib_cap)
-      return true;
-   uint32_t nc = MAX2(16u, MAX2(b->ib_cap * 2u, b->ib_count + add));
-   struct radv_ioaccel_ib_desc *p = realloc(b->ibs, nc * sizeof(*p));
-   if (!p)
-      return false;
-   b->ibs = p;
-   b->ib_cap = nc;
-   return true;
-}
-
-static bool
-batch_append_wait_ev(struct radv_ioaccel_pending_batch *b, radv_ioaccel_mtlevent_t ev, uint64_t val)
-{
-   for (uint32_t i = 0; i < b->wait_ev_count; i++) {
-      if (b->wait_evs[i].event_name == ev.event_name) {
-         if (val > b->wait_vals[i])
-            b->wait_vals[i] = val;
-         return true;
-      }
-   }
-   if (b->wait_ev_count == b->wait_ev_cap) {
-      uint32_t nc = MAX2(8u, b->wait_ev_cap * 2u);
-      radv_ioaccel_mtlevent_t *ne = realloc(b->wait_evs, nc * sizeof(*ne));
-      uint64_t *nv = realloc(b->wait_vals, nc * sizeof(*nv));
-      if (!ne || !nv) {
-         if (ne) b->wait_evs = ne;
-         if (nv) b->wait_vals = nv;
-         return false;
-      }
-      b->wait_evs = ne;
-      b->wait_vals = nv;
-      b->wait_ev_cap = nc;
-   }
-   b->wait_evs[b->wait_ev_count] = ev;
-   b->wait_vals[b->wait_ev_count] = val;
-   b->wait_ev_count++;
-   return true;
-}
-
-static bool
-batch_append_sig_ev(struct radv_ioaccel_pending_batch *b, radv_ioaccel_mtlevent_t ev, uint64_t val)
-{
-   for (uint32_t i = 0; i < b->sig_ev_count; i++) {
-      if (b->sig_evs[i].event_name == ev.event_name) {
-         if (val > b->sig_vals[i])
-            b->sig_vals[i] = val;
-         return true;
-      }
-   }
-   if (b->sig_ev_count == b->sig_ev_cap) {
-      uint32_t nc = MAX2(8u, b->sig_ev_cap * 2u);
-      radv_ioaccel_mtlevent_t *ne = realloc(b->sig_evs, nc * sizeof(*ne));
-      uint64_t *nv = realloc(b->sig_vals, nc * sizeof(*nv));
-      if (!ne || !nv) {
-         if (ne) b->sig_evs = ne;
-         if (nv) b->sig_vals = nv;
-         return false;
-      }
-      b->sig_evs = ne;
-      b->sig_vals = nv;
-      b->sig_ev_cap = nc;
-   }
-   b->sig_evs[b->sig_ev_count] = ev;
-   b->sig_vals[b->sig_ev_count] = val;
-   b->sig_ev_count++;
-   return true;
-}
-
-static bool
-batch_append_cpu_sig(struct radv_ioaccel_pending_batch *b, struct radv_ioaccel_sync_state *st, uint64_t gen)
-{
-   if (b->cpu_sig_count == b->cpu_sig_cap) {
-      uint32_t nc = MAX2(16u, b->cpu_sig_cap * 2u);
-      struct radv_ioaccel_sync_state **ns = realloc(b->cpu_sig_states, nc * sizeof(*ns));
-      uint64_t *ng = realloc(b->cpu_sig_gens, nc * sizeof(*ng));
-      if (!ns || !ng) {
-         if (ns) b->cpu_sig_states = ns;
-         if (ng) b->cpu_sig_gens = ng;
-         return false;
-      }
-      b->cpu_sig_states = ns;
-      b->cpu_sig_gens = ng;
-      b->cpu_sig_cap = nc;
-   }
-   b->cpu_sig_states[b->cpu_sig_count] = st;
-   b->cpu_sig_gens[b->cpu_sig_count] = gen;
-   b->cpu_sig_count++;
-   return true;
-}
-
-/* Caller MUST hold ctx->queue_submit_mtx[ip]. */
-static VkResult
-flush_pending_batch_locked(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
-                           enum radv_ioaccel_flush_reason reason)
-{
-   struct radv_ioaccel_pending_batch *b = &ctx->pending[ip];
-   if (!b->active)
-      return VK_SUCCESS;
-
-   struct radv_ioaccel_winsys *ws = ctx->ws;
-   b->active = false;
-   atomic_fetch_sub_explicit(&ws->pending_batch_count, 1u, memory_order_release);
-
-   /* Append pre-recorded GFX10.3 Apple/Metal state-restore postamble IB ONCE at the tail of
-    * every real GFX batch so shared [00] HWChannel: GFX never leaks dirty persistent registers
-    * into WindowServer. Pure-sync NOP batches touch zero GPU registers and omit gfx_restore_ib.
-    */
-   if (!b->is_nop_only && ip == AMD_IP_GFX && b->ib_count > 0 && ws->gfx_restore_ib &&
-       b->ibs[b->ib_count - 1].channel_idx == RADV_IOACCEL_CHANNEL_GFX) {
-      if (batch_reserve_ibs(b, 1u)) {
-         b->ibs[b->ib_count].channel_idx = RADV_IOACCEL_CHANNEL_GFX;
-         b->ibs[b->ib_count].va = ws->gfx_restore_ib->base.va;
-         b->ibs[b->ib_count].cdw = ws->gfx_restore_ib_cdw;
-         b->ibs[b->ib_count].rsrc_id = ws->gfx_restore_ib->rsrc_id;
-         b->ib_count++;
-      }
-   }
-
-   VkResult res = VK_SUCCESS;
-   uint32_t total_ibs = b->ib_count;
-   uint32_t logical_submits = b->submit_count;
-
-   for (uint32_t off = 0; off < total_ibs; ) {
-      uint32_t ch = b->ibs[off].channel_idx;
-      uint32_t cnt = 1;
-      while (cnt < 16u && off + cnt < total_ibs && b->ibs[off + cnt].channel_idx == ch)
-         cnt++;
-
-      bool is_first = (off == 0);
-      bool is_last = (off + cnt == total_ibs);
-
-      res = submit_ib_chunk(ctx, ip, b->ibs + off, cnt,
-                            is_first ? b->wait_ev_count : 0, b->wait_evs, b->wait_vals,
-                            is_last ? b->sig_ev_count : 0, b->sig_evs, b->sig_vals,
-                            is_last ? b->cpu_sig_count : 0, b->cpu_sig_states, b->cpu_sig_gens,
-                            b->is_nop_only, true /* was_deferred */);
-      if (res != VK_SUCCESS) {
-         if (!is_last) {
-            for (uint32_t i = 0; i < b->cpu_sig_count; i++) {
-               pthread_mutex_lock(&b->cpu_sig_states[i]->mtx);
-               if (b->cpu_sig_states[i]->deferred_unflushed > 0)
-                  b->cpu_sig_states[i]->deferred_unflushed--;
-               pthread_mutex_unlock(&b->cpu_sig_states[i]->mtx);
-               radv_ioaccel_sync_state_unref(b->cpu_sig_states[i]);
-            }
-         }
-         break;
-      }
-      off += cnt;
-   }
-
-   if (cs_perf_enabled() && total_ibs > 0)
-      cs_perf_record_coalesce(logical_submits, total_ibs, reason);
-
-   b->ib_count = 0;
-   b->wait_ev_count = 0;
-   b->sig_ev_count = 0;
-   b->cpu_sig_count = 0;
-   b->submit_count = 0;
-   b->is_nop_only = false;
-   b->last_preamble_va = 0;
-   return res;
-}
-
-VkResult
-radv_ioaccel_ctx_flush_ip(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
-                          enum radv_ioaccel_flush_reason reason)
-{
-   if (!ctx || (unsigned)ip >= AMD_NUM_IP_TYPES)
-      return VK_SUCCESS;
-   if (atomic_load_explicit(&ctx->ws->pending_batch_count, memory_order_acquire) == 0)
-      return VK_SUCCESS;
-
-   pthread_mutex_lock(&ctx->queue_submit_mtx[ip]);
-   VkResult res = flush_pending_batch_locked(ctx, ip, reason);
-   pthread_mutex_unlock(&ctx->queue_submit_mtx[ip]);
-   return res;
-}
-
-void
-radv_ioaccel_winsys_flush_all(struct radv_ioaccel_winsys *ws,
-                              enum radv_ioaccel_flush_reason reason)
-{
-   if (!ws || atomic_load_explicit(&ws->pending_batch_count, memory_order_acquire) == 0)
-      return;
-
-   pthread_mutex_lock(&ws->ctx_list_mtx);
-   list_for_each_entry(struct radv_ioaccel_ctx, ctx, &ws->ctx_list, ws_link) {
-      if (atomic_load_explicit(&ws->pending_batch_count, memory_order_acquire) == 0)
-         break;
-      for (unsigned ip = 0; ip < AMD_NUM_IP_TYPES; ip++) {
-         if (!ctx->cq[ip])
-            continue;
-         pthread_mutex_lock(&ctx->queue_submit_mtx[ip]);
-         if (ctx->pending[ip].active)
-            flush_pending_batch_locked(ctx, (enum amd_ip_type)ip, reason);
-         pthread_mutex_unlock(&ctx->queue_submit_mtx[ip]);
-      }
-   }
-   pthread_mutex_unlock(&ws->ctx_list_mtx);
-}
-
-void
-radv_ioaccel_ctx_fini_pending(struct radv_ioaccel_ctx *ctx)
-{
-   for (unsigned ip = 0; ip < AMD_NUM_IP_TYPES; ip++) {
-      struct radv_ioaccel_pending_batch *b = &ctx->pending[ip];
-      free(b->ibs);
-      free(b->wait_evs);
-      free(b->wait_vals);
-      free(b->sig_evs);
-      free(b->sig_vals);
-      free(b->cpu_sig_states);
-      free(b->cpu_sig_gens);
-      memset(b, 0, sizeof(*b));
-   }
-}
-
 static VkResult
 radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_submit_info *submit,
                        uint32_t wait_count, const struct vk_sync_wait *waits, uint32_t signal_count,
@@ -1277,27 +913,24 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    if (ip >= AMD_NUM_IP_TYPES || !ctx->cq[ip])
       ip = AMD_IP_GFX;
 
-   /* Collect preamble IBs separately from main+postamble IBs so coalesced same-queue
-    * submissions without wait barriers can skip redundant initial_preamble_cs.
+   /* Collect IBs: initial preambles -> main CS array -> postambles */
+   struct submit_ib_desc *ibs = NULL;
+   unsigned num_ibs = 0, cap_ibs = 0;
+   append_cs_list(submit->initial_preamble_cs, submit->initial_preamble_count, &ibs, &num_ibs, &cap_ibs);
+   append_cs_list(submit->cs_array, submit->cs_count, &ibs, &num_ibs, &cap_ibs);
+   append_cs_list(submit->postamble_cs, submit->postamble_count, &ibs, &num_ibs, &cap_ibs);
+
+   /* Empty submission handling:
+    * - Pure vkQueueWaitIdle (wait_count == 0 && signal_count == 0): drain queue via ctx_wait_idle().
+    * - Pure sync relay (wait_count > 0 || signal_count > 0, e.g. D3D12 Queue::Signal/Wait for
+    *   UE5 / FSR3 cross-queue timeline handoff): enqueue an asynchronous 16-DW NOP IB carrying
+    *   all GPU wait/signal MTLEvents without draining the queue or appending gfx_restore_ib.
     */
-   struct radv_ioaccel_ib_desc *pream_ibs = NULL;
-   unsigned num_pream_ibs = 0, cap_pream_ibs = 0;
-   append_cs_list(submit->initial_preamble_cs, submit->initial_preamble_count,
-                  &pream_ibs, &num_pream_ibs, &cap_pream_ibs);
-
-   struct radv_ioaccel_ib_desc *body_ibs = NULL;
-   unsigned num_body_ibs = 0, cap_body_ibs = 0;
-   append_cs_list(submit->cs_array, submit->cs_count, &body_ibs, &num_body_ibs, &cap_body_ibs);
-   append_cs_list(submit->postamble_cs, submit->postamble_count, &body_ibs, &num_body_ibs, &cap_body_ibs);
-
-   unsigned total_raw_ibs = num_pream_ibs + num_body_ibs;
    bool is_nop_sync = false;
-   struct radv_ioaccel_ib_desc nop_ib_desc;
-
-   if (total_raw_ibs == 0) {
-      free(pream_ibs);
-      free(body_ibs);
+   struct submit_ib_desc nop_ib_desc;
+   if (num_ibs == 0) {
       if (wait_count == 0 && signal_count == 0) {
+         free(ibs);
          if (!ws->base.ctx_wait_idle(_ctx, ip, submit->queue_index))
             return VK_ERROR_DEVICE_LOST;
          return VK_SUCCESS;
@@ -1305,18 +938,17 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
 
       struct radv_ioaccel_bo *nop_bo = (ip == AMD_IP_SDMA) ? ws->nop_ib_sdma : ws->nop_ib_gfx;
       if (nop_bo) {
+         free(ibs);
          nop_ib_desc.channel_idx = ip_to_ioaccel_channel(ip);
          nop_ib_desc.va = nop_bo->base.va;
          nop_ib_desc.cdw = 16u;
          nop_ib_desc.rsrc_id = nop_bo->rsrc_id;
-         pream_ibs = NULL;
-         num_pream_ibs = 0;
-         body_ibs = &nop_ib_desc;
-         num_body_ibs = 1;
-         total_raw_ibs = 1;
+         ibs = &nop_ib_desc;
+         num_ibs = 1;
+         cap_ibs = 1;
          is_nop_sync = true;
       } else {
-         radv_ioaccel_winsys_flush_all(ws, RADV_IOACCEL_FLUSH_IDLE);
+         free(ibs);
          for (uint32_t i = 0; i < wait_count; i++) {
             struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(waits[i].sync);
             if (st) {
@@ -1354,72 +986,10 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       }
    }
 
-   /* Phase 1 (ZERO queue_submit_mtx held -> ABBA-deadlock-free):
-    * If any wait targets a cross-queue/cross-context producer whose signal is still buffered
-    * in an unflushed pending batch, flush all pending batches first so kernel sees SIGNAL before WAIT.
-    */
-   if (wait_count > 0 && atomic_load_explicit(&ws->pending_batch_count, memory_order_acquire) > 0) {
-      bool need_cross_q_flush = false;
-      for (uint32_t i = 0; i < wait_count && !need_cross_q_flush; i++) {
-         struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(waits[i].sync);
-         if (!st)
-            continue;
-         pthread_mutex_lock(&st->mtx);
-         if (st->deferred_unflushed > 0) {
-            void *prod_ctx = st->last_sig_ctx;
-            int8_t prod_ip = st->last_sig_ip;
-            if (st->is_timeline) {
-               uint64_t wv = waits[i].wait_value;
-               if (wv > 0 && st->value < wv && wv > st->flushed_pending_value) {
-                  uint64_t best_val = UINT64_MAX;
-                  for (uint32_t k = 0; k < st->tl_count; k++) {
-                     uint32_t idx = (st->tl_head + RADV_IOACCEL_TIMELINE_HIST - 1u - k) % RADV_IOACCEL_TIMELINE_HIST;
-                     if (st->tl_vals[idx] >= wv && st->tl_vals[idx] < best_val) {
-                        best_val = st->tl_vals[idx];
-                        prod_ctx = st->tl_ctxs[idx];
-                        prod_ip = st->tl_ips[idx];
-                     }
-                  }
-                  if (prod_ctx != (void *)ctx || prod_ip != (int8_t)ip)
-                     need_cross_q_flush = true;
-               }
-            } else if (!st->signaled) {
-               if (prod_ctx != (void *)ctx || prod_ip != (int8_t)ip)
-                  need_cross_q_flush = true;
-            }
-         }
-         pthread_mutex_unlock(&st->mtx);
-         radv_ioaccel_sync_state_unref(st);
-      }
-      if (need_cross_q_flush)
-         radv_ioaccel_winsys_flush_all(ws, RADV_IOACCEL_FLUSH_CROSS_Q);
-   }
-
-   /* Detect multi-channel gang submissions (e.g. ACE follower + GFX leader) */
-   uint32_t expected_ch = ip_to_ioaccel_channel(ip);
-   bool multi_channel = false;
-   for (unsigned i = 0; i < num_pream_ibs && !multi_channel; i++) {
-      if (pream_ibs[i].channel_idx != expected_ch)
-         multi_channel = true;
-   }
-   for (unsigned i = 0; i < num_body_ibs && !multi_channel; i++) {
-      if (body_ibs[i].channel_idx != expected_ch)
-         multi_channel = true;
-   }
-
-   /* Phase 2: Serialize all submissions & batch coalescing on (ctx, ip). */
-   pthread_mutex_lock(&ctx->queue_submit_mtx[ip]);
-
-   /* Collect external cross-queue GPU Wait Events; omit same-(ctx, ip) redundant MTLEvent waits
-    * because IOAccelCommandQueue executes submissions on the same (ctx, ip) in strict FIFO order.
-    */
+   /* Prepare GPU Wait Events for unsignaled waits that have a live pending GPU MTLEvent */
    radv_ioaccel_mtlevent_t *wait_evs = NULL;
    uint64_t *wait_vals = NULL;
    uint32_t wait_ev_count = 0;
-   bool prof_has_ext_wait = false;
-   bool prof_has_same_ip_wait = false;
-   int8_t prof_ext_src_ip = -1;
-
    if (wait_count > 0) {
       wait_evs = calloc(wait_count, sizeof(*wait_evs));
       wait_vals = calloc(wait_count, sizeof(*wait_vals));
@@ -1428,58 +998,35 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
          if (!st)
             continue;
          pthread_mutex_lock(&st->mtx);
-         uint64_t target_ev = 0;
-         void *prod_ctx = st->last_sig_ctx;
-         int8_t prod_ip = st->last_sig_ip;
-
          if (st->is_timeline) {
             uint64_t wv = waits[i].wait_value;
             if (wv > 0 && st->value < wv && st->has_ev && st->pending_value >= wv) {
-               target_ev = st->ev_val;
+               uint64_t target_ev = st->ev_val;
                uint64_t best_val = UINT64_MAX;
                for (uint32_t k = 0; k < st->tl_count; k++) {
                   uint32_t idx = (st->tl_head + RADV_IOACCEL_TIMELINE_HIST - 1u - k) % RADV_IOACCEL_TIMELINE_HIST;
                   if (st->tl_vals[idx] >= wv && st->tl_vals[idx] < best_val) {
                      best_val = st->tl_vals[idx];
                      target_ev = st->tl_evs[idx];
-                     prod_ctx = st->tl_ctxs[idx];
-                     prod_ip = st->tl_ips[idx];
                   }
+               }
+               if (target_ev > 0) {
+                  wait_evs[wait_ev_count] = st->ev;
+                  wait_vals[wait_ev_count] = target_ev;
+                  wait_ev_count++;
                }
             }
          } else if (!st->signaled && st->has_ev && st->ev_pending && st->ev_val > 0) {
-            target_ev = st->ev_val;
-         }
-
-         if (target_ev > 0) {
-            if (prod_ctx == (void *)ctx && prod_ip == (int8_t)ip) {
-               /* Strictly redundant intra-queue FIFO wait — omit MTLEvent round-trip */
-               prof_has_same_ip_wait = true;
-            } else {
-               wait_evs[wait_ev_count] = st->ev;
-               wait_vals[wait_ev_count] = target_ev;
-               wait_ev_count++;
-               prof_has_ext_wait = true;
-               prof_ext_src_ip = prod_ip;
-            }
+            wait_evs[wait_ev_count] = st->ev;
+            wait_vals[wait_ev_count] = st->ev_val;
+            wait_ev_count++;
          }
          pthread_mutex_unlock(&st->mtx);
          radv_ioaccel_sync_state_unref(st);
       }
    }
 
-   if (cs_perf_enabled()) {
-      cs_perf_record_submit_profile(ip, is_nop_sync, total_raw_ibs,
-                                    num_pream_ibs > 0,
-                                    prof_has_ext_wait, prof_ext_src_ip,
-                                    prof_has_same_ip_wait);
-   }
-
-   /* Prepare GPU Signal Events + deferred-tagged CPU completion refs.
-    * Mark pending_value / ev_pending immediately so Mesa's VK_SYNC_WAIT_PENDING fast poll
-    * succeeds for subsequent same-queue submits without breaking coalescing; track
-    * deferred_unflushed so any CPU wait/poll or cross-queue submit flushes before blocking.
-    */
+   /* Prepare GPU Signal Events + generation/timeline-tagged CPU completion state refs */
    radv_ioaccel_mtlevent_t *sig_evs = NULL;
    uint64_t *sig_vals = NULL;
    uint32_t sig_ev_count = 0;
@@ -1498,24 +1045,14 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             continue;
          radv_ioaccel_sync_state_ensure_event(st, ws);
          pthread_mutex_lock(&st->mtx);
-         st->ws = ws;
-         st->last_sig_ctx = (void *)ctx;
-         st->last_sig_ip = (int8_t)ip;
-         st->deferred_unflushed++;
          uint64_t target_tag;
          if (st->is_timeline) {
             target_tag = signals[i].signal_value;
-            if (target_tag > st->pending_value) {
-               st->pending_value = target_tag;
-               pthread_cond_broadcast(&st->cond);
-            }
             if (st->has_ev && target_tag > 0) {
                st->ev_val++;
                uint32_t slot = st->tl_head;
                st->tl_vals[slot] = target_tag;
                st->tl_evs[slot] = st->ev_val;
-               st->tl_ctxs[slot] = (void *)ctx;
-               st->tl_ips[slot] = (int8_t)ip;
                st->tl_head = (slot + 1u) % RADV_IOACCEL_TIMELINE_HIST;
                if (st->tl_count < RADV_IOACCEL_TIMELINE_HIST)
                   st->tl_count++;
@@ -1527,8 +1064,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             st->gen++;
             target_tag = st->gen;
             st->signaled = false;
-            st->ev_pending = true;
-            pthread_cond_broadcast(&st->cond);
+            st->ev_pending = false;
             if (st->has_ev) {
                st->ev_val++;
                sig_evs[sig_ev_count] = st->ev;
@@ -1537,17 +1073,18 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             }
          }
          pthread_mutex_unlock(&st->mtx);
-         cpu_sig_states[cpu_sig_count] = st; /* transfers ref to batch */
+         cpu_sig_states[cpu_sig_count] = st; /* transfers ref to last chunk */
          cpu_sig_gens[cpu_sig_count] = target_tag;
          cpu_sig_count++;
       }
    }
 
-   /* Pure-sync wait with zero external wait events and zero signals: complete no-op! */
+   /* Pure-sync wait where every wait sync is already satisfied and nothing needs signaling:
+    * skip the kernel submit trap completely while still recording empty_submits telemetry.
+    */
    if (is_nop_sync && wait_ev_count == 0 && sig_ev_count == 0 && cpu_sig_count == 0) {
       if (cs_perf_enabled())
          cs_perf_record(0, 0, 0, 0, 0, 0, true, true);
-      pthread_mutex_unlock(&ctx->queue_submit_mtx[ip]);
       free(wait_evs);
       free(wait_vals);
       free(sig_evs);
@@ -1557,102 +1094,52 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       return VK_SUCCESS;
    }
 
-   struct radv_ioaccel_pending_batch *b = &ctx->pending[ip];
-   bool coalesce_en = cs_coalesce_enabled() && (ip != AMD_IP_SDMA) && !multi_channel;
+   /* Append pre-recorded GFX10.3 Apple/Metal state-restore postamble IB at the tail of every
+    * real GFX submission so shared [00] HWChannel: GFX never leaks RADV-dirty persistent registers
+    * (e.g. SPI_INTERP_CONTROL_0, TA_BC_BASE_ADDR, VGT_SHADER_STAGES_EN) into WindowServer.
+    * Pure-sync NOP submissions touch zero GPU registers and intentionally omit gfx_restore_ib.
+    */
+   if (!is_nop_sync && ip == AMD_IP_GFX && num_ibs > 0 && ws->gfx_restore_ib &&
+       ibs[num_ibs - 1].channel_idx == RADV_IOACCEL_CHANNEL_GFX) {
+      if (num_ibs == cap_ibs) {
+         unsigned nc = MAX2(8u, cap_ibs * 2u);
+         ibs = realloc(ibs, nc * sizeof(*ibs));
+         cap_ibs = nc;
+      }
+      ibs[num_ibs].channel_idx = RADV_IOACCEL_CHANNEL_GFX;
+      ibs[num_ibs].va = ws->gfx_restore_ib->base.va;
+      ibs[num_ibs].cdw = ws->gfx_restore_ib_cdw;
+      ibs[num_ibs].rsrc_id = ws->gfx_restore_ib->rsrc_id;
+      num_ibs++;
+   }
+
+   /* Submit same-channel IBs atomically in one cq_submit (up to 16 top-level IB1s;
+    * with IB1 CHAIN=1 enabled, GFX/Compute frames collapse to <= 4 top-level IB1s).
+    */
    VkResult res = VK_SUCCESS;
+   for (unsigned off = 0; off < num_ibs; ) {
+      uint32_t ch = ibs[off].channel_idx;
+      unsigned cnt = 1;
+      while (cnt < 16 && off + cnt < num_ibs && ibs[off + cnt].channel_idx == ch)
+         cnt++;
 
-   /* Decide whether existing pending batch must be flushed BEFORE appending this submission */
-   if (b->active) {
-      if (wait_ev_count > 0) {
-         res = flush_pending_batch_locked(ctx, ip, RADV_IOACCEL_FLUSH_EXT_WAIT);
-      } else if (!coalesce_en) {
-         res = flush_pending_batch_locked(ctx, ip, RADV_IOACCEL_FLUSH_IMMEDIATE);
-      } else {
-         /* Compute how many IBs this submission will add if coalesced */
-         uint64_t pream_va = (num_pream_ibs == 1) ? pream_ibs[0].va : 0;
-         bool skip_pream = (!b->is_nop_only && wait_count == 0 && num_pream_ibs == 1 &&
-                            pream_va != 0 && pream_va == b->last_preamble_va);
-         bool skip_nop = (is_nop_sync && !b->is_nop_only);
-         uint32_t add_ibs = skip_nop ? 0u : ((skip_pream ? 0u : num_pream_ibs) + num_body_ibs);
+      bool is_first = (off == 0);
+      bool is_last = (off + cnt == num_ibs);
 
-         if (b->submit_count >= RADV_IOACCEL_MAX_COALESCE_SUBMITS ||
-             (add_ibs > 0 && b->ib_count + add_ibs > RADV_IOACCEL_MAX_COALESCE_IBS)) {
-            res = flush_pending_batch_locked(ctx, ip, RADV_IOACCEL_FLUSH_LIMIT);
+      res = submit_ib_chunk(ctx, ip, ibs + off, cnt,
+                            is_first ? wait_ev_count : 0, wait_evs, wait_vals,
+                            is_last ? sig_ev_count : 0, sig_evs, sig_vals,
+                            is_last ? cpu_sig_count : 0, cpu_sig_states, cpu_sig_gens,
+                            is_nop_sync);
+      if (res != VK_SUCCESS) {
+         if (!is_last) {
+            for (uint32_t i = 0; i < cpu_sig_count; i++)
+               radv_ioaccel_sync_state_unref(cpu_sig_states[i]);
          }
+         break;
       }
+      off += cnt;
    }
-
-   if (res != VK_SUCCESS) {
-      for (uint32_t i = 0; i < cpu_sig_count; i++) {
-         pthread_mutex_lock(&cpu_sig_states[i]->mtx);
-         if (cpu_sig_states[i]->deferred_unflushed > 0)
-            cpu_sig_states[i]->deferred_unflushed--;
-         pthread_mutex_unlock(&cpu_sig_states[i]->mtx);
-         radv_ioaccel_sync_state_unref(cpu_sig_states[i]);
-      }
-      pthread_mutex_unlock(&ctx->queue_submit_mtx[ip]);
-      free(wait_evs);
-      free(wait_vals);
-      free(sig_evs);
-      free(sig_vals);
-      free(cpu_sig_states);
-      free(cpu_sig_gens);
-      free(pream_ibs);
-      if (!is_nop_sync)
-         free(body_ibs);
-      return res;
-   }
-
-   /* Append this submission into ctx->pending[ip] */
-   bool was_active = b->active;
-   if (!was_active) {
-      b->active = true;
-      b->is_nop_only = is_nop_sync;
-      b->last_preamble_va = 0;
-      atomic_fetch_add_explicit(&ws->pending_batch_count, 1u, memory_order_release);
-   } else if (!is_nop_sync) {
-      b->is_nop_only = false;
-   }
-
-   uint64_t pream_va = (num_pream_ibs == 1) ? pream_ibs[0].va : 0;
-   bool skip_pream = (was_active && !b->is_nop_only && wait_count == 0 && num_pream_ibs == 1 &&
-                      pream_va != 0 && pream_va == b->last_preamble_va);
-   bool skip_nop = (was_active && is_nop_sync && !b->is_nop_only);
-
-   if (!skip_nop) {
-      uint32_t add_pream = skip_pream ? 0u : num_pream_ibs;
-      uint32_t add_total = add_pream + num_body_ibs;
-      if (batch_reserve_ibs(b, add_total)) {
-         if (add_pream > 0) {
-            memcpy(b->ibs + b->ib_count, pream_ibs, add_pream * sizeof(*pream_ibs));
-            b->ib_count += add_pream;
-            if (num_pream_ibs == 1 && wait_count == 0)
-               b->last_preamble_va = pream_va;
-         }
-         if (num_body_ibs > 0) {
-            memcpy(b->ibs + b->ib_count, body_ibs, num_body_ibs * sizeof(*body_ibs));
-            b->ib_count += num_body_ibs;
-         }
-      }
-   }
-
-   for (uint32_t i = 0; i < wait_ev_count; i++)
-      batch_append_wait_ev(b, wait_evs[i], wait_vals[i]);
-   for (uint32_t i = 0; i < sig_ev_count; i++)
-      batch_append_sig_ev(b, sig_evs[i], sig_vals[i]);
-   for (uint32_t i = 0; i < cpu_sig_count; i++)
-      batch_append_cpu_sig(b, cpu_sig_states[i], cpu_sig_gens[i]);
-   b->submit_count++;
-
-   /* Immediately flush if coalescing is disabled, SDMA/multi-channel, or batch limit reached */
-   if (!coalesce_en) {
-      res = flush_pending_batch_locked(ctx, ip, RADV_IOACCEL_FLUSH_IMMEDIATE);
-   } else if (b->submit_count >= RADV_IOACCEL_MAX_COALESCE_SUBMITS ||
-              b->ib_count >= RADV_IOACCEL_MAX_COALESCE_IBS) {
-      res = flush_pending_batch_locked(ctx, ip, RADV_IOACCEL_FLUSH_LIMIT);
-   }
-
-   pthread_mutex_unlock(&ctx->queue_submit_mtx[ip]);
 
    free(wait_evs);
    free(wait_vals);
@@ -1660,9 +1147,8 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    free(sig_vals);
    free(cpu_sig_states);
    free(cpu_sig_gens);
-   free(pream_ibs);
    if (!is_nop_sync)
-      free(body_ibs);
+      free(ibs);
    return res;
 }
 
