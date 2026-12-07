@@ -18,7 +18,7 @@
 #include "vk_device.h"
 
 static struct radv_ioaccel_sync_state *
-sync_state_alloc(bool signaled)
+sync_state_alloc(bool is_timeline, uint64_t initial_value)
 {
    struct radv_ioaccel_sync_state *st = calloc(1, sizeof(*st));
    if (!st)
@@ -27,13 +27,23 @@ sync_state_alloc(bool signaled)
    atomic_init(&st->refcount, 1);
    pthread_mutex_init(&st->mtx, NULL);
    pthread_cond_init(&st->cond, NULL);
-   st->signaled = signaled;
+   st->is_timeline = is_timeline;
+   if (is_timeline) {
+      st->value = initial_value;
+      st->pending_value = initial_value;
+   } else {
+      st->signaled = (initial_value != 0);
+   }
    return st;
 }
+
+static VkResult radv_ioaccel_sync_init(struct vk_device *device, struct vk_sync *base, uint64_t initial_value);
 
 struct radv_ioaccel_sync_state *
 radv_ioaccel_sync_get_state_ref(struct vk_sync *base)
 {
+   if (!base || !base->type || base->type->init != radv_ioaccel_sync_init)
+      return NULL;
    struct radv_ioaccel_sync *s = container_of(base, struct radv_ioaccel_sync, base);
    struct radv_ioaccel_sync_state *st = s->state;
    if (st)
@@ -56,24 +66,58 @@ radv_ioaccel_sync_state_unref(struct radv_ioaccel_sync_state *st)
 }
 
 void
-radv_ioaccel_sync_state_signal_cpu(struct radv_ioaccel_sync_state *st)
+radv_ioaccel_sync_state_signal_cpu(struct radv_ioaccel_sync_state *st, uint64_t value)
 {
    pthread_mutex_lock(&st->mtx);
-   st->gen++;
-   st->signaled = true;
-   st->ev_pending = false;
+   if (st->is_timeline) {
+      if (value > st->value)
+         st->value = value;
+      if (value > st->pending_value)
+         st->pending_value = value;
+   } else {
+      st->gen++;
+      st->signaled = true;
+      st->ev_pending = false;
+   }
    pthread_cond_broadcast(&st->cond);
    pthread_mutex_unlock(&st->mtx);
 }
 
 void
-radv_ioaccel_sync_state_signal_gpu_complete(struct radv_ioaccel_sync_state *st, uint64_t target_gen)
+radv_ioaccel_sync_state_mark_pending(struct radv_ioaccel_sync_state *st, uint64_t target_gen_or_val)
 {
    pthread_mutex_lock(&st->mtx);
-   if (st->gen == target_gen) {
-      st->signaled = true;
-      st->ev_pending = false;
-      pthread_cond_broadcast(&st->cond);
+   if (st->is_timeline) {
+      if (target_gen_or_val > st->pending_value) {
+         st->pending_value = target_gen_or_val;
+         pthread_cond_broadcast(&st->cond);
+      }
+   } else {
+      if (st->gen == target_gen_or_val && !st->signaled) {
+         st->ev_pending = true;
+         pthread_cond_broadcast(&st->cond);
+      }
+   }
+   pthread_mutex_unlock(&st->mtx);
+}
+
+void
+radv_ioaccel_sync_state_signal_gpu_complete(struct radv_ioaccel_sync_state *st, uint64_t target_gen_or_val)
+{
+   pthread_mutex_lock(&st->mtx);
+   if (st->is_timeline) {
+      if (target_gen_or_val > st->value) {
+         st->value = target_gen_or_val;
+         if (st->value > st->pending_value)
+            st->pending_value = st->value;
+         pthread_cond_broadcast(&st->cond);
+      }
+   } else {
+      if (st->gen == target_gen_or_val) {
+         st->signaled = true;
+         st->ev_pending = false;
+         pthread_cond_broadcast(&st->cond);
+      }
    }
    pthread_mutex_unlock(&st->mtx);
 }
@@ -98,7 +142,8 @@ radv_ioaccel_sync_init(struct vk_device *device, struct vk_sync *base, uint64_t 
 {
    (void)device;
    struct radv_ioaccel_sync *s = container_of(base, struct radv_ioaccel_sync, base);
-   s->state = sync_state_alloc(initial_value != 0);
+   bool is_timeline = (base->flags & VK_SYNC_IS_TIMELINE) != 0;
+   s->state = sync_state_alloc(is_timeline, initial_value);
    return s->state ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
@@ -115,9 +160,20 @@ static VkResult
 radv_ioaccel_sync_signal(struct vk_device *device, struct vk_sync *base, uint64_t value)
 {
    (void)device;
-   (void)value;
    struct radv_ioaccel_sync *s = container_of(base, struct radv_ioaccel_sync, base);
-   radv_ioaccel_sync_state_signal_cpu(s->state);
+   radv_ioaccel_sync_state_signal_cpu(s->state, value);
+   return VK_SUCCESS;
+}
+
+static VkResult
+radv_ioaccel_sync_get_value(struct vk_device *device, struct vk_sync *base, uint64_t *value)
+{
+   (void)device;
+   struct radv_ioaccel_sync *s = container_of(base, struct radv_ioaccel_sync, base);
+   struct radv_ioaccel_sync_state *st = s->state;
+   pthread_mutex_lock(&st->mtx);
+   *value = st->is_timeline ? st->value : (st->signaled ? 1u : 0u);
+   pthread_mutex_unlock(&st->mtx);
    return VK_SUCCESS;
 }
 
@@ -141,7 +197,7 @@ radv_ioaccel_sync_move(struct vk_device *device, struct vk_sync *dst_base, struc
    struct radv_ioaccel_sync *dst = container_of(dst_base, struct radv_ioaccel_sync, base);
    struct radv_ioaccel_sync *src = container_of(src_base, struct radv_ioaccel_sync, base);
 
-   struct radv_ioaccel_sync_state *fresh = sync_state_alloc(false);
+   struct radv_ioaccel_sync_state *fresh = sync_state_alloc(false, 0);
    if (!fresh)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -151,18 +207,29 @@ radv_ioaccel_sync_move(struct vk_device *device, struct vk_sync *dst_base, struc
    return VK_SUCCESS;
 }
 
+static inline bool
+sync_is_ready_locked(const struct radv_ioaccel_sync_state *st, uint64_t wait_value,
+                     enum vk_sync_wait_flags wait_flags)
+{
+   bool pending_ok = (wait_flags & VK_SYNC_WAIT_PENDING) != 0;
+   if (st->is_timeline) {
+      if (wait_value == 0)
+         return true;
+      return pending_ok ? (st->pending_value >= wait_value) : (st->value >= wait_value);
+   }
+   return pending_ok ? (st->signaled || st->ev_pending) : st->signaled;
+}
+
 static VkResult
 radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t wait_value,
                        enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
 {
    (void)device;
-   (void)wait_value;
-   (void)wait_flags;
    struct radv_ioaccel_sync *s = container_of(base, struct radv_ioaccel_sync, base);
    struct radv_ioaccel_sync_state *st = s->state;
 
    pthread_mutex_lock(&st->mtx);
-   if (st->signaled) {
+   if (sync_is_ready_locked(st, wait_value, wait_flags)) {
       pthread_mutex_unlock(&st->mtx);
       return VK_SUCCESS;
    }
@@ -175,7 +242,7 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
    /* Mesa passes abs_timeout_ns on os_time_get_nano() (CLOCK_MONOTONIC) clock;
     * convert remaining delta to CLOCK_REALTIME for pthread_cond_timedwait.
     */
-   while (!st->signaled) {
+   while (!sync_is_ready_locked(st, wait_value, wait_flags)) {
       int64_t now_ns = os_time_get_nano();
       uint64_t rel_ns;
       if (abs_timeout_ns == UINT64_MAX) {
@@ -196,7 +263,7 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
       ts.tv_nsec = (long)(total_ns % 1000000000ULL);
 
       int rc = pthread_cond_timedwait(&st->cond, &st->mtx, &ts);
-      if (rc == ETIMEDOUT && !st->signaled) {
+      if (rc == ETIMEDOUT && !sync_is_ready_locked(st, wait_value, wait_flags)) {
          if (abs_timeout_ns != UINT64_MAX && (uint64_t)os_time_get_nano() >= abs_timeout_ns) {
             pthread_mutex_unlock(&st->mtx);
             return VK_TIMEOUT;
@@ -212,14 +279,17 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
 const struct vk_sync_type radv_ioaccel_sync_type = {
    .size = sizeof(struct radv_ioaccel_sync),
    .features = VK_SYNC_FEATURE_BINARY |
+               VK_SYNC_FEATURE_TIMELINE |
                VK_SYNC_FEATURE_GPU_WAIT |
                VK_SYNC_FEATURE_GPU_MULTI_WAIT |
                VK_SYNC_FEATURE_CPU_WAIT |
                VK_SYNC_FEATURE_CPU_RESET |
-               VK_SYNC_FEATURE_CPU_SIGNAL,
+               VK_SYNC_FEATURE_CPU_SIGNAL |
+               VK_SYNC_FEATURE_WAIT_PENDING,
    .init = radv_ioaccel_sync_init,
    .finish = radv_ioaccel_sync_finish,
    .signal = radv_ioaccel_sync_signal,
+   .get_value = radv_ioaccel_sync_get_value,
    .reset = radv_ioaccel_sync_reset,
    .move = radv_ioaccel_sync_move,
    .wait = radv_ioaccel_sync_wait,

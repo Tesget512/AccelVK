@@ -378,7 +378,7 @@ index 12690a2..99046b7 100644
    link_depends : vulkan_icd_link_depends,
    gnu_symbol_visibility : 'hidden',
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
-index 4105774..1b958f7 100644
+index 4105774..c773fc5 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
 @@ -38,7 +38,9 @@
@@ -420,6 +420,27 @@ index 4105774..1b958f7 100644
  #else
     const struct radv_physical_device *pdev = radv_device_physical(device);
     drmDevicePtr drm_device;
+@@ -1707,9 +1712,20 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
+    }
+    device->private_sdma_queue = VK_NULL_HANDLE;
+ 
++#ifdef __APPLE__
++   /* On macOS IOAccelerator, Private VRAM (type=0x40) has no CPU mapping while
++    * Shared GTT (type=0x00) traverses PCIe. Default shader arenas to SDMA-uploaded
++    * invisible VRAM unless explicitly opted out via ACCELVK_NO_DMASHADERS=1.
++    */
++   const char *no_dma_sh = getenv("ACCELVK_NO_DMASHADERS");
++   bool apple_dma_shaders = !(no_dma_sh && no_dma_sh[0] == '1');
++   device->shader_use_invisible_vram = (apple_dma_shaders || (instance->perftest_flags & RADV_PERFTEST_DMA_SHADERS)) &&
++                                       pdev->info.gfx_level >= GFX7;
++#else
+    device->shader_use_invisible_vram = (instance->perftest_flags & RADV_PERFTEST_DMA_SHADERS) &&
+                                        /* SDMA buffer copy is only implemented for GFX7+. */
+                                        pdev->info.gfx_level >= GFX7;
++#endif
+    result = radv_init_shader_upload_queue(device);
+    if (result != VK_SUCCESS)
+       goto fail;
 diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
 index f5a9aad..ae877d9 100644
 --- a/src/amd/vulkan/radv_instance.c

@@ -13,7 +13,7 @@
 #include <string.h>
 #include <time.h>
 
-#define RADV_IOACCEL_MAX_GFX_INFLIGHT 6u
+#define RADV_IOACCEL_MAX_GFX_INFLIGHT 12u
 
 #include "ac_cmdbuf_cp.h"
 #include "sid.h"
@@ -844,6 +844,9 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    sub.cmds[0].notify_1 = (uint64_t)(uintptr_t)blk_sched;
    sub.cmds[0].notify_2 = (uint64_t)(uintptr_t)blk_comp;
 
+   for (uint32_t i = 0; i < cpu_sig_count; i++)
+      atomic_fetch_add(&cpu_sig_states[i]->refcount, 1);
+
    atomic_thread_fence(memory_order_seq_cst);
    uint64_t t_cq0 = perf ? cs_mono_ns() : 0;
    IOReturn kr = ws->api.cq_submit(ctx->cq[ip], &sub);
@@ -853,6 +856,11 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
          CFRelease(rsrc_refs[i]);
    }
    pthread_mutex_unlock(&ctx->submit_scratch_mtx);
+   for (uint32_t i = 0; i < cpu_sig_count; i++) {
+      if (kr == kIOReturnSuccess)
+         radv_ioaccel_sync_state_mark_pending(cpu_sig_states[i], cpu_sig_gens[i]);
+      radv_ioaccel_sync_state_unref(cpu_sig_states[i]);
+   }
    if (perf && kr == kIOReturnSuccess) {
       cs_perf_record(rsrc_count, t_bp1 - t_bp0, t_snap1 - t_snap0,
                      t_sh1 - t_sh0, t_cq1 - t_cq0, t_cq1 - t_all0, kcmd_hit && seg_hit);
@@ -917,10 +925,18 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_sec += 5;
             pthread_mutex_lock(&st->mtx);
-            uint64_t wait_gen = st->gen;
-            while (!st->signaled && st->gen == wait_gen) {
-               if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)
-                  break;
+            if (st->is_timeline) {
+               uint64_t wv = waits[i].wait_value;
+               while (wv > 0 && st->value < wv) {
+                  if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)
+                     break;
+               }
+            } else {
+               uint64_t wait_gen = st->gen;
+               while (!st->signaled && st->gen == wait_gen) {
+                  if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)
+                     break;
+               }
             }
             pthread_mutex_unlock(&st->mtx);
             radv_ioaccel_sync_state_unref(st);
@@ -931,7 +947,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       for (uint32_t i = 0; i < signal_count; i++) {
          struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(signals[i].sync);
          if (st) {
-            radv_ioaccel_sync_state_signal_cpu(st);
+            radv_ioaccel_sync_state_signal_cpu(st, signals[i].signal_value);
             radv_ioaccel_sync_state_unref(st);
          }
       }
@@ -950,7 +966,25 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
          if (!st)
             continue;
          pthread_mutex_lock(&st->mtx);
-         if (!st->signaled && st->has_ev && st->ev_pending && st->ev_val > 0) {
+         if (st->is_timeline) {
+            uint64_t wv = waits[i].wait_value;
+            if (wv > 0 && st->value < wv && st->has_ev && st->pending_value >= wv) {
+               uint64_t target_ev = st->ev_val;
+               uint64_t best_val = UINT64_MAX;
+               for (uint32_t k = 0; k < st->tl_count; k++) {
+                  uint32_t idx = (st->tl_head + RADV_IOACCEL_TIMELINE_HIST - 1u - k) % RADV_IOACCEL_TIMELINE_HIST;
+                  if (st->tl_vals[idx] >= wv && st->tl_vals[idx] < best_val) {
+                     best_val = st->tl_vals[idx];
+                     target_ev = st->tl_evs[idx];
+                  }
+               }
+               if (target_ev > 0) {
+                  wait_evs[wait_ev_count] = st->ev;
+                  wait_vals[wait_ev_count] = target_ev;
+                  wait_ev_count++;
+               }
+            }
+         } else if (!st->signaled && st->has_ev && st->ev_pending && st->ev_val > 0) {
             wait_evs[wait_ev_count] = st->ev;
             wait_vals[wait_ev_count] = st->ev_val;
             wait_ev_count++;
@@ -960,7 +994,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       }
    }
 
-   /* Prepare GPU Signal Events + generation-tagged CPU completion state refs */
+   /* Prepare GPU Signal Events + generation/timeline-tagged CPU completion state refs */
    radv_ioaccel_mtlevent_t *sig_evs = NULL;
    uint64_t *sig_vals = NULL;
    uint32_t sig_ev_count = 0;
@@ -979,21 +1013,37 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             continue;
          radv_ioaccel_sync_state_ensure_event(st, ws);
          pthread_mutex_lock(&st->mtx);
-         st->gen++;
-         uint64_t target_gen = st->gen;
-         st->signaled = false;
-         if (st->has_ev) {
-            st->ev_val++;
-            st->ev_pending = true;
-            sig_evs[sig_ev_count] = st->ev;
-            sig_vals[sig_ev_count] = st->ev_val;
-            sig_ev_count++;
+         uint64_t target_tag;
+         if (st->is_timeline) {
+            target_tag = signals[i].signal_value;
+            if (st->has_ev && target_tag > 0) {
+               st->ev_val++;
+               uint32_t slot = st->tl_head;
+               st->tl_vals[slot] = target_tag;
+               st->tl_evs[slot] = st->ev_val;
+               st->tl_head = (slot + 1u) % RADV_IOACCEL_TIMELINE_HIST;
+               if (st->tl_count < RADV_IOACCEL_TIMELINE_HIST)
+                  st->tl_count++;
+               sig_evs[sig_ev_count] = st->ev;
+               sig_vals[sig_ev_count] = st->ev_val;
+               sig_ev_count++;
+            }
          } else {
-            st->ev_pending = false;
+            st->gen++;
+            target_tag = st->gen;
+            st->signaled = false;
+            if (st->has_ev) {
+               st->ev_val++;
+               sig_evs[sig_ev_count] = st->ev;
+               sig_vals[sig_ev_count] = st->ev_val;
+               sig_ev_count++;
+            } else {
+               st->ev_pending = false;
+            }
          }
          pthread_mutex_unlock(&st->mtx);
          cpu_sig_states[cpu_sig_count] = st; /* transfers ref to last chunk */
-         cpu_sig_gens[cpu_sig_count] = target_gen;
+         cpu_sig_gens[cpu_sig_count] = target_tag;
          cpu_sig_count++;
       }
    }
@@ -1091,8 +1141,7 @@ radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws)
 {
    struct radeon_winsys_bo *rbo = NULL;
    VkResult res = ws->base.buffer_create(&ws->base, 4096u, 256u, RADEON_DOMAIN_GTT,
-                                         RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
-                                         RADEON_FLAG_32BIT,
+                                         RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
                                          RADV_BO_PRIORITY_CS, 0, &rbo);
    if (res != VK_SUCCESS || !rbo)
       return;
@@ -1106,11 +1155,13 @@ radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws)
 
    uint32_t cdw = 0;
 
-   /* Drain RADV pixel and compute waves before restoring shared GFX ring registers */
-   buf[cdw++] = PKT3(PKT3_EVENT_WRITE, 0, 0);
-   buf[cdw++] = EVENT_TYPE(V_028A90_PS_PARTIAL_FLUSH) | EVENT_INDEX(4);
-   buf[cdw++] = PKT3(PKT3_EVENT_WRITE, 0, 0);
-   buf[cdw++] = EVENT_TYPE(V_028A90_CS_PARTIAL_FLUSH) | EVENT_INDEX(4);
+   /* NOTE (P1-C): On GFX10.3, SET_CONTEXT_REG automatically rolls hardware context banks,
+    * SET_SH_REG is SPI-latched per draw/dispatch launch, and GE_PC_ALLOC / GE_USER_VGPR_EN /
+    * VGT_INSTANCE_BASE_ID are GE-latched per draw (matching Mesa radv_cmd_buffer.c inline
+    * emissions). Omitting PS_PARTIAL_FLUSH + CS_PARTIAL_FLUSH here eliminates 32-35 forced
+    * full-GPU wave drains per frame while still restoring every persistent Metal register
+    * before kernel EOP / WindowServer switch.
+    */
 
    /* Restore persistent GFX10.3 context registers that RADV modifies (in gfx_init or draws)
     * but AMDRadeonX6000MTLDriver RenderEncoder/Pipeline/Blt paths do not re-emit per pass.
