@@ -223,7 +223,56 @@ struct radv_ioaccel_slab {
    struct list_head link;
 };
 
-#define RADV_IOACCEL_SHMEM_POOL_MAX 64u
+#define RADV_IOACCEL_SHMEM_POOL_MAX       64u
+#define RADV_IOACCEL_MAX_COALESCE_IBS     15u /* leaves 1 slot for gfx_restore_ib (<= 16 IB1s/cq_submit) */
+#define RADV_IOACCEL_MAX_COALESCE_SUBMITS 8u  /* max submits coalesced per cq_submit */
+
+enum radv_ioaccel_flush_reason {
+   RADV_IOACCEL_FLUSH_LIMIT = 0,
+   RADV_IOACCEL_FLUSH_EXT_WAIT = 1,
+   RADV_IOACCEL_FLUSH_CROSS_Q = 2,
+   RADV_IOACCEL_FLUSH_CPU_WAIT = 3,
+   RADV_IOACCEL_FLUSH_PRESENT = 4,
+   RADV_IOACCEL_FLUSH_IDLE = 5,
+   RADV_IOACCEL_FLUSH_BUF_DESTROY = 6,
+   RADV_IOACCEL_FLUSH_IMMEDIATE = 7,
+   RADV_IOACCEL_FLUSH_NUM_REASONS = 8,
+};
+
+struct radv_ioaccel_ib_desc {
+   uint32_t channel_idx;
+   uint64_t va;
+   uint32_t cdw;
+   uint32_t rsrc_id;
+};
+
+struct radv_ioaccel_sync_state;
+
+struct radv_ioaccel_pending_batch {
+   bool active;
+   bool is_nop_only;
+   uint32_t submit_count;
+   uint64_t last_preamble_va;
+
+   struct radv_ioaccel_ib_desc *ibs;
+   uint32_t ib_count;
+   uint32_t ib_cap;
+
+   radv_ioaccel_mtlevent_t *wait_evs;
+   uint64_t *wait_vals;
+   uint32_t wait_ev_count;
+   uint32_t wait_ev_cap;
+
+   radv_ioaccel_mtlevent_t *sig_evs;
+   uint64_t *sig_vals;
+   uint32_t sig_ev_count;
+   uint32_t sig_ev_cap;
+
+   struct radv_ioaccel_sync_state **cpu_sig_states;
+   uint64_t *cpu_sig_gens;
+   uint32_t cpu_sig_count;
+   uint32_t cpu_sig_cap;
+};
 
 typedef struct {
    uint32_t id;
@@ -274,16 +323,26 @@ struct radv_ioaccel_winsys {
    /* Pre-recorded 64-byte (16-DW) NOP IBs for pure-sync (num_ibs == 0) async MTLEvent relays */
    struct radv_ioaccel_bo *nop_ib_gfx;
    struct radv_ioaccel_bo *nop_ib_sdma;
+
+   /* Active contexts list & pending coalesced batch counter for deadlock-free global flush */
+   pthread_mutex_t ctx_list_mtx;
+   struct list_head ctx_list;
+   atomic_uint_fast32_t pending_batch_count;
 };
 
 struct radv_ioaccel_ctx {
    struct radv_ioaccel_winsys *ws;
+   struct list_head ws_link;
    CFTypeRef cq[AMD_NUM_IP_TYPES];
    dispatch_queue_t dq[AMD_NUM_IP_TYPES];
 
    pthread_mutex_t inflight_mtx;
    pthread_cond_t inflight_cond;
    uint64_t inflight_count[AMD_NUM_IP_TYPES];
+
+   /* Per-IP submission serialization & deferred same-queue coalescing batch */
+   pthread_mutex_t queue_submit_mtx[AMD_NUM_IP_TYPES];
+   struct radv_ioaccel_pending_batch pending[AMD_NUM_IP_TYPES];
 
    /* Per-context reusable BO-snapshot arrays (eliminates 4x malloc/free per submit_ib_chunk) */
    pthread_mutex_t submit_scratch_mtx;
@@ -303,18 +362,24 @@ struct radv_ioaccel_sync_state {
    bool is_timeline;
    bool signaled;          /* binary mode */
    uint64_t gen;           /* binary mode */
-   uint64_t value;         /* timeline mode: completed value */
-   uint64_t pending_value; /* timeline mode: highest submitted or completed value */
+   uint64_t value;                 /* timeline mode: completed value */
+   uint64_t flushed_pending_value; /* timeline mode: highest value already sent to cq_submit */
+   uint64_t pending_value;         /* timeline mode: highest buffered, submitted, or completed value */
 
    struct radv_ioaccel_winsys *ws;
    radv_ioaccel_mtlevent_t ev;
    bool has_ev;
    bool ev_pending;
    uint64_t ev_val;
+   int8_t last_sig_ip; /* -1 if unknown/CPU, else enum amd_ip_type */
+   void *last_sig_ctx;
+   uint32_t deferred_unflushed; /* buffered signals in unflushed pending batches */
 
-   /* Ring mapping submitted timeline values -> MTLEvent counter values */
+   /* Ring mapping submitted timeline values -> MTLEvent counter values + producer (ctx, ip) */
    uint64_t tl_vals[RADV_IOACCEL_TIMELINE_HIST];
    uint64_t tl_evs[RADV_IOACCEL_TIMELINE_HIST];
+   void *tl_ctxs[RADV_IOACCEL_TIMELINE_HIST];
+   int8_t tl_ips[RADV_IOACCEL_TIMELINE_HIST];
    uint32_t tl_head;
    uint32_t tl_count;
 };
@@ -358,6 +423,11 @@ bool radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, st
 void radv_ioaccel_cs_init_functions(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_cs_fini_restore_ib(struct radv_ioaccel_winsys *ws);
+VkResult radv_ioaccel_ctx_flush_ip(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
+                                   enum radv_ioaccel_flush_reason reason);
+void radv_ioaccel_winsys_flush_all(struct radv_ioaccel_winsys *ws,
+                                   enum radv_ioaccel_flush_reason reason);
+void radv_ioaccel_ctx_fini_pending(struct radv_ioaccel_ctx *ctx);
 
 VkResult radv_ioaccel_winsys_import_iosurface(struct radeon_winsys *_ws,
                                               uint32_t iosurface_id,

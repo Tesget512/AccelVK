@@ -907,6 +907,9 @@ radv_ioaccel_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *
    struct radv_ioaccel_winsys *ws = radv_ioaccel_winsys(_ws);
    struct radv_ioaccel_bo *bo = radv_ioaccel_bo(_bo);
 
+   if (atomic_load_explicit(&ws->pending_batch_count, memory_order_acquire) > 0)
+      radv_ioaccel_winsys_flush_all(ws, RADV_IOACCEL_FLUSH_BUF_DESTROY);
+
    if (bo->parent_slab) {
       struct radv_ioaccel_slab *slab = bo->parent_slab;
       struct radv_ioaccel_slab *slab_to_free = NULL;
@@ -1048,6 +1051,8 @@ radv_ioaccel_bo_wait_for_idle(struct radeon_winsys *_ws, struct radeon_winsys_bo
    struct radv_ioaccel_winsys *ws = radv_ioaccel_winsys(_ws);
    (void)_bo;
 
+   radv_ioaccel_winsys_flush_all(ws, RADV_IOACCEL_FLUSH_IDLE);
+
    struct timespec ts;
    clock_gettime(CLOCK_REALTIME, &ts);
    ts.tv_sec += 5; /* 5-second safety watchdog */
@@ -1085,6 +1090,8 @@ radv_ioaccel_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prio
    pthread_mutex_init(&ctx->inflight_mtx, NULL);
    pthread_cond_init(&ctx->inflight_cond, NULL);
    pthread_mutex_init(&ctx->submit_scratch_mtx, NULL);
+   for (unsigned ip = 0; ip < AMD_NUM_IP_TYPES; ip++)
+      pthread_mutex_init(&ctx->queue_submit_mtx[ip], NULL);
 
    const enum amd_ip_type ips[] = {AMD_IP_GFX, AMD_IP_COMPUTE, AMD_IP_SDMA};
    const char *labels[] = {"com.accelvk.radv.gfx", "com.accelvk.radv.compute", "com.accelvk.radv.sdma"};
@@ -1097,6 +1104,9 @@ radv_ioaccel_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prio
             CFRelease(ctx->cq[ips[j]]);
             dispatch_release(ctx->dq[ips[j]]);
          }
+         for (unsigned k = 0; k < AMD_NUM_IP_TYPES; k++)
+            pthread_mutex_destroy(&ctx->queue_submit_mtx[k]);
+         pthread_mutex_destroy(&ctx->submit_scratch_mtx);
          pthread_cond_destroy(&ctx->inflight_cond);
          pthread_mutex_destroy(&ctx->inflight_mtx);
          free(ctx);
@@ -1105,6 +1115,10 @@ radv_ioaccel_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prio
       ctx->dq[ip] = dispatch_queue_create(labels[i], DISPATCH_QUEUE_SERIAL);
       ws->api.cq_setdq(ctx->cq[ip], ctx->dq[ip]);
    }
+
+   pthread_mutex_lock(&ws->ctx_list_mtx);
+   list_addtail(&ctx->ws_link, &ws->ctx_list);
+   pthread_mutex_unlock(&ws->ctx_list_mtx);
 
    *out_ctx = (struct radeon_winsys_ctx *)ctx;
    return VK_SUCCESS;
@@ -1117,17 +1131,26 @@ radv_ioaccel_ctx_destroy(struct radeon_winsys_ctx *_ctx)
    if (!ctx)
       return;
 
-   /* Drain all in-flight submissions before destroying ctx / mutex / cond (prevents UAF in blk_comp) */
+   struct radv_ioaccel_winsys *ws = ctx->ws;
+   pthread_mutex_lock(&ws->ctx_list_mtx);
+   list_delinit(&ctx->ws_link);
+   pthread_mutex_unlock(&ws->ctx_list_mtx);
+
+   /* Flush any deferred batches and drain all in-flight submissions before destroying ctx */
    for (unsigned ip = 0; ip < AMD_NUM_IP_TYPES; ip++) {
-      if (ctx->cq[ip])
+      if (ctx->cq[ip]) {
+         radv_ioaccel_ctx_flush_ip(ctx, (enum amd_ip_type)ip, RADV_IOACCEL_FLUSH_IDLE);
          radv_ioaccel_ctx_wait_idle(_ctx, (enum amd_ip_type)ip, 0);
+      }
    }
+   radv_ioaccel_ctx_fini_pending(ctx);
 
    for (unsigned ip = 0; ip < AMD_NUM_IP_TYPES; ip++) {
       if (ctx->cq[ip])
          CFRelease(ctx->cq[ip]);
       if (ctx->dq[ip])
          dispatch_release(ctx->dq[ip]);
+      pthread_mutex_destroy(&ctx->queue_submit_mtx[ip]);
    }
    pthread_mutex_destroy(&ctx->submit_scratch_mtx);
    free(ctx->rsrc_ids);
@@ -1146,6 +1169,8 @@ radv_ioaccel_ctx_wait_idle(struct radeon_winsys_ctx *_ctx, enum amd_ip_type ip, 
    (void)ring_index;
    if (ip >= AMD_NUM_IP_TYPES)
       return true;
+
+   radv_ioaccel_ctx_flush_ip(ctx, ip, RADV_IOACCEL_FLUSH_IDLE);
 
    struct timespec ts;
    clock_gettime(CLOCK_REALTIME, &ts);
@@ -1302,6 +1327,7 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
       IOObjectRelease(ws->svc);
    radv_ioaccel_api_unload(&ws->api);
 
+   pthread_mutex_destroy(&ws->ctx_list_mtx);
    pthread_mutex_destroy(&ws->shmem_pool_mtx);
    pthread_cond_destroy(&ws->global_inflight_cond);
    pthread_mutex_destroy(&ws->global_inflight_mtx);
@@ -1338,6 +1364,9 @@ radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys 
    pthread_mutex_init(&ws->global_inflight_mtx, NULL);
    pthread_cond_init(&ws->global_inflight_cond, NULL);
    pthread_mutex_init(&ws->shmem_pool_mtx, NULL);
+   pthread_mutex_init(&ws->ctx_list_mtx, NULL);
+   list_inithead(&ws->ctx_list);
+   atomic_init(&ws->pending_batch_count, 0);
 
    if (!radv_ioaccel_api_load(&ws->api))
       goto fail;

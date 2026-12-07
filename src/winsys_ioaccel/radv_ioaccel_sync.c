@@ -28,8 +28,10 @@ sync_state_alloc(bool is_timeline, uint64_t initial_value)
    pthread_mutex_init(&st->mtx, NULL);
    pthread_cond_init(&st->cond, NULL);
    st->is_timeline = is_timeline;
+   st->last_sig_ip = -1;
    if (is_timeline) {
       st->value = initial_value;
+      st->flushed_pending_value = initial_value;
       st->pending_value = initial_value;
    } else {
       st->signaled = (initial_value != 0);
@@ -72,6 +74,8 @@ radv_ioaccel_sync_state_signal_cpu(struct radv_ioaccel_sync_state *st, uint64_t 
    if (st->is_timeline) {
       if (value > st->value)
          st->value = value;
+      if (value > st->flushed_pending_value)
+         st->flushed_pending_value = value;
       if (value > st->pending_value)
          st->pending_value = value;
    } else {
@@ -108,6 +112,8 @@ radv_ioaccel_sync_state_signal_gpu_complete(struct radv_ioaccel_sync_state *st, 
    if (st->is_timeline) {
       if (target_gen_or_val > st->value) {
          st->value = target_gen_or_val;
+         if (st->value > st->flushed_pending_value)
+            st->flushed_pending_value = st->value;
          if (st->value > st->pending_value)
             st->pending_value = st->value;
          pthread_cond_broadcast(&st->cond);
@@ -172,6 +178,15 @@ radv_ioaccel_sync_get_value(struct vk_device *device, struct vk_sync *base, uint
    struct radv_ioaccel_sync *s = container_of(base, struct radv_ioaccel_sync, base);
    struct radv_ioaccel_sync_state *st = s->state;
    pthread_mutex_lock(&st->mtx);
+   bool need_flush = st->is_timeline
+                        ? (st->deferred_unflushed > 0 && st->flushed_pending_value <= st->value)
+                        : (st->deferred_unflushed > 0 && !st->signaled);
+   if (need_flush && st->ws) {
+      struct radv_ioaccel_winsys *ws = st->ws;
+      pthread_mutex_unlock(&st->mtx);
+      radv_ioaccel_winsys_flush_all(ws, RADV_IOACCEL_FLUSH_CPU_WAIT);
+      pthread_mutex_lock(&st->mtx);
+   }
    *value = st->is_timeline ? st->value : (st->signaled ? 1u : 0u);
    pthread_mutex_unlock(&st->mtx);
    return VK_SUCCESS;
@@ -232,6 +247,25 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
    if (sync_is_ready_locked(st, wait_value, wait_flags)) {
       pthread_mutex_unlock(&st->mtx);
       return VK_SUCCESS;
+   }
+
+   /* Flush deferred same-queue batches ONLY if the specific wait target is still buffered
+    * (timeline wait_value > flushed_pending_value, or unsignaled deferred binary sync).
+    * Waiting on an already-flushed older frame's timeline point will NOT break the current
+    * frame's coalescing batch!
+    */
+   bool need_flush = st->is_timeline
+                        ? (st->deferred_unflushed > 0 && wait_value > st->flushed_pending_value)
+                        : (st->deferred_unflushed > 0 && !st->signaled);
+   if (!(wait_flags & VK_SYNC_WAIT_PENDING) && need_flush && st->ws) {
+      struct radv_ioaccel_winsys *ws = st->ws;
+      pthread_mutex_unlock(&st->mtx);
+      radv_ioaccel_winsys_flush_all(ws, RADV_IOACCEL_FLUSH_CPU_WAIT);
+      pthread_mutex_lock(&st->mtx);
+      if (sync_is_ready_locked(st, wait_value, wait_flags)) {
+         pthread_mutex_unlock(&st->mtx);
+         return VK_SUCCESS;
+      }
    }
 
    if (abs_timeout_ns == 0) {
