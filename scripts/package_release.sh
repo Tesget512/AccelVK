@@ -97,12 +97,44 @@ export DYLD_FALLBACK_LIBRARY_PATH="${ACCELVK_DIR}:/usr/lib"
 ./your_vulkan_app
 ```
 
-## Windows DX12 Games via Wine + vkd3d-proton
-Point Wine's `libMoltenVK.dylib` / `libvulkan.1.dylib` loader slot to `${ACCELVK_DIR}/libvulkan.1.dylib` and export:
+## Running Windows DX12/DX11 Games via CrossOver / Wine (vkd3d-proton + DXVK)
+
+Always work on an **isolated APFS Copy-on-Write (`cp -cR`) copy** of the CrossOver Wine runtime and an isolated prefix — **never modify `/Applications/CrossOver.app` directly**.
+
 ```bash
+export ACCELVK_DIR="/path/to/AccelVK-macos-x86_64"
+export WORK_DIR="/path/to/accelvk-wine-sandbox"
+mkdir -p "${WORK_DIR}"
+
+# 1. Clone CrossOver's Wine runtime via APFS CoW and replace MoltenVK/GPTK in the copy only
+cp -cR "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver" "${WORK_DIR}/CrossOver"
+rm -rf "${WORK_DIR}/CrossOver/lib/libMoltenVK"*.dylib \
+       "${WORK_DIR}/CrossOver/lib/wine/x86_64-unix/libMoltenVK"*.dylib \
+       "${WORK_DIR}/CrossOver/lib64/apple_gptk" \
+       "${WORK_DIR}/CrossOver/lib/apple_gptk"
+ln -sf "${ACCELVK_DIR}/libvulkan.1.dylib" "${WORK_DIR}/CrossOver/lib/libMoltenVK.dylib"
+ln -sf "${ACCELVK_DIR}/libvulkan.1.dylib" "${WORK_DIR}/CrossOver/lib/libvulkan.1.dylib"
+
+# 2. Deploy official vkd3d-proton (d3d12.dll, d3d12core.dll) & DXVK (dxgi.dll, d3d11.dll) into an isolated prefix
+export WINEPREFIX="${WORK_DIR}/prefix"
+export WINE_BIN="${WORK_DIR}/CrossOver/bin/wine"
+"${WINE_BIN}" wineboot --init
+cp -f "/path/to/vkd3d-proton/x64/d3d12.dll"     "${WINEPREFIX}/drive_c/windows/system32/"
+cp -f "/path/to/vkd3d-proton/x64/d3d12core.dll" "${WINEPREFIX}/drive_c/windows/system32/"
+cp -f "/path/to/dxvk/x64/dxgi.dll"              "${WINEPREFIX}/drive_c/windows/system32/"
+cp -f "/path/to/dxvk/x64/d3d11.dll"             "${WINEPREFIX}/drive_c/windows/system32/"
+
+# 3. Launch with AccelVK ICD
 export VK_ICD_FILENAMES="${ACCELVK_DIR}/accelvk_icd.json"
-export DYLD_FALLBACK_LIBRARY_PATH="${ACCELVK_DIR}:/usr/lib"
+export DYLD_FALLBACK_LIBRARY_PATH="${ACCELVK_DIR}:${WORK_DIR}/CrossOver/lib:/usr/lib"
+export WINEDLLOVERRIDES="d3d12,d3d12core=n;dxgi,d3d11=n"
+"${WINE_BIN}" "/path/to/game.exe" -dx12
 ```
+
+*(Native out-of-the-box integration with the **Port86** launcher is planned for a future release.)*
+
+## Hardware Verification Scope
+Currently verified on real hardware with **AMD Radeon RX 6750 GRE 12GB (Navi 22)** only; other RDNA2 (Navi 21/23/24) and RDNA1 (Navi 10/12/14) models use auto-topology / generation-aware paths and await community hardware reports (`ACCELVK_INFO_LOG=1`).
 
 ## Optional Runtime Environment Variables
 - `ACCELVK_GPU_INDEX=<N>`: Select AMD GPU index `N` on multi-GPU / eGPU systems.

@@ -1,3 +1,5 @@
+English | [简体中文](README_zh.md)
+
 # AccelVK
 
 **Native Pure-User-Space Vulkan 1.4 Driver (Mesa RADV + ACO) for AMD GPUs on macOS x86_64 — Zero `Metal.framework`, Zero Kext.**
@@ -32,13 +34,15 @@ For full design details (IOAccelerator ABI, 4 MiB Slab Suballocator, `IOAccelRes
 
 ## GPU Support Matrix
 
-| Family | macOS Kernel Driver | Target Silicon / Examples | Status |
+| Family | macOS Kernel Driver | Target Silicon / Examples | Hardware Verification Status |
 |---|---|---|---|
-| **RDNA2 (GFX10.3)** | `AMDRadeonX6000.kext` | **Navi 22** (RX 6700 / 6700 XT / 6750 XT / **6750 GRE 12GB**) | **Verified on Hardware** |
-| **RDNA2 (GFX10.3)** | `AMDRadeonX6000.kext` | **Navi 21** (RX 6800 / 6800 XT / 6900 XT / W6800), **Navi 23** (RX 6600 / 6650 XT / W6600), **Navi 24** (RX 6400 / 6500 XT / W6400) | **Supported (Auto-Topology, 8-SA `cu_masks`)** |
-| **RDNA1 (GFX10.1)** | `AMDRadeonX6000.kext` | **Navi 10** (RX 5700 / 5700 XT / W5700), **Navi 12** (Pro 5600M), **Navi 14** (RX 5500 XT / 5300) | **Experimental** (PCI table + GFX10.1 restore IB implemented; pending hardware verification) |
+| **RDNA2 (GFX10.3)** | `AMDRadeonX6000.kext` | **Navi 22** — AMD Radeon **RX 6750 GRE 12GB** (RX 6700 / 6700 XT / 6750 XT family) | **Hardware Verified** (RX 6750 GRE 12GB) |
+| **RDNA2 (GFX10.3)** | `AMDRadeonX6000.kext` | **Navi 21** (RX 6800 / 6800 XT / 6900 XT / W6800), **Navi 23** (RX 6600 / 6650 XT / W6600), **Navi 24** (RX 6400 / 6500 XT / W6400) | **Unverified on Hardware** (Auto-topology + 8-SA `cu_masks` implemented) |
+| **RDNA1 (GFX10.1)** | `AMDRadeonX6000.kext` | **Navi 10** (RX 5700 / 5700 XT / W5700), **Navi 12** (Pro 5600M), **Navi 14** (RX 5500 XT / 5300) | **Unverified on Hardware** (PCI table + GFX10.1 restore IB implemented) |
 | **Vega (GFX9)** | `AMDRadeonX5000.kext` | Vega 10 / Vega 20 | **Roadmap Stub** (`kBackendX5000Stub`; awaits on-device ABI audit) |
 | **Polaris (GFX8)** | `AMDRadeonX4000.kext` | Polaris 10 / 11 / 12 | **Roadmap Stub** (`kBackendX4000Stub`; awaits on-device ABI audit) |
+
+> **Hardware Testing Scope**: To date, full real-hardware verification and end-to-end acceptance testing have **only been performed on AMD Radeon RX 6750 GRE 12GB (Navi 22)**. All other RDNA2 (Navi 21 / 23 / 24) and RDNA1 (Navi 10 / 12 / 14) models rely on automatic topology probing and generation-aware code paths and have **not yet been validated on physical hardware**. Community hardware testing is welcome — please open an issue with your `ACCELVK_INFO_LOG=1` startup log and test results.
 
 Multi-GPU and eGPU systems are supported via automatic IORegistry enumeration and `ACCELVK_GPU_INDEX=<N>`.
 
@@ -75,20 +79,81 @@ make radv && make release
 
 ---
 
-## Running Applications
+## Running Native macOS Vulkan Applications
 
-### Native macOS Vulkan Apps
 ```bash
-export ACCELVK_DIR="$PWD/dist/AccelVK-macos-x86_64"
+export ACCELVK_DIR="/path/to/AccelVK-macos-x86_64"
 export VK_ICD_FILENAMES="${ACCELVK_DIR}/accelvk_icd.json"
 export DYLD_FALLBACK_LIBRARY_PATH="${ACCELVK_DIR}:/usr/lib"
 ./your_vulkan_app
 ```
 
-### Windows DX12 Applications via Wine + `vkd3d-proton`
-1. Point Wine's Vulkan loader library slot (`libvulkan.1.dylib` / `libMoltenVK.dylib`) to `${ACCELVK_DIR}/libvulkan.1.dylib`.
-2. Install `vkd3d-proton` (`d3d12.dll`, `d3d12core.dll`) and `dxvk` (`dxgi.dll`) into the Wine prefix.
-3. Export `VK_ICD_FILENAMES="${ACCELVK_DIR}/accelvk_icd.json"` and `DYLD_FALLBACK_LIBRARY_PATH="${ACCELVK_DIR}:/usr/lib"`.
+---
+
+## Running Windows DX12/DX11 Games via CrossOver / Wine
+
+To run Windows DirectX 12/11 games with AccelVK (`vkd3d-proton` + `DXVK`), always work on an **isolated APFS Copy-on-Write (`cp -cR`) copy** of the CrossOver Wine runtime and an isolated Wine prefix — **never modify `/Applications/CrossOver.app` in place**.
+
+### 1. Prepare an Isolated CrossOver Wine Copy & Wire AccelVK's Vulkan Loader
+```bash
+export ACCELVK_DIR="/path/to/AccelVK-macos-x86_64"
+export WORK_DIR="/path/to/accelvk-wine-sandbox"
+mkdir -p "${WORK_DIR}"
+
+# Clone CrossOver's Wine runtime using APFS CoW (zero modification to /Applications/CrossOver.app)
+cp -cR "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver" "${WORK_DIR}/CrossOver"
+
+# Remove MoltenVK and Apple GPTK / D3DMetal libraries inside the isolated copy only
+rm -rf "${WORK_DIR}/CrossOver/lib/libMoltenVK"*.dylib \
+       "${WORK_DIR}/CrossOver/lib/wine/x86_64-unix/libMoltenVK"*.dylib \
+       "${WORK_DIR}/CrossOver/lib64/apple_gptk" \
+       "${WORK_DIR}/CrossOver/lib/apple_gptk"
+
+# Point CrossOver's MoltenVK / Vulkan loader slot to AccelVK's Khronos Vulkan Loader
+ln -sf "${ACCELVK_DIR}/libvulkan.1.dylib" "${WORK_DIR}/CrossOver/lib/libMoltenVK.dylib"
+ln -sf "${ACCELVK_DIR}/libvulkan.1.dylib" "${WORK_DIR}/CrossOver/lib/libvulkan.1.dylib"
+```
+
+*(If your Wine runner stores frameworks in a `frameworks/` directory instead of `lib/`, remove `frameworks/libMoltenVK*.dylib`, `frameworks/libD3DMetal.dylib`, `frameworks/libd3dshared.dylib`, and symlink `frameworks/libMoltenVK.dylib` and `frameworks/libvulkan.1.dylib` to `${ACCELVK_DIR}/libvulkan.1.dylib`.)*
+
+### 2. Deploy Upstream `vkd3d-proton` & `DXVK` into an Isolated Wine Prefix
+```bash
+export WINEPREFIX="${WORK_DIR}/prefix"
+export WINE_BIN="${WORK_DIR}/CrossOver/bin/wine"
+
+# Initialize a fresh isolated prefix (or cp -cR an existing bottle)
+"${WINE_BIN}" wineboot --init
+
+# Remove any GPTK winemetal shims in the isolated prefix if present
+rm -f "${WINEPREFIX}/drive_c/windows/system32/winemetal"*.dll \
+      "${WINEPREFIX}/drive_c/windows/syswow64/winemetal"*.dll
+
+# Copy official upstream vkd3d-proton DLLs (DirectX 12 -> Vulkan)
+cp -f "/path/to/vkd3d-proton/x64/d3d12.dll"     "${WINEPREFIX}/drive_c/windows/system32/"
+cp -f "/path/to/vkd3d-proton/x64/d3d12core.dll" "${WINEPREFIX}/drive_c/windows/system32/"
+cp -f "/path/to/vkd3d-proton/x86/d3d12.dll"     "${WINEPREFIX}/drive_c/windows/syswow64/"
+cp -f "/path/to/vkd3d-proton/x86/d3d12core.dll" "${WINEPREFIX}/drive_c/windows/syswow64/"
+
+# Copy official upstream DXVK DLLs (DXGI + DirectX 11/10/9 -> Vulkan)
+for dll in dxgi.dll d3d11.dll d3d10core.dll d3d9.dll; do
+    cp -f "/path/to/dxvk/x64/${dll}" "${WINEPREFIX}/drive_c/windows/system32/"
+    cp -f "/path/to/dxvk/x32/${dll}" "${WINEPREFIX}/drive_c/windows/syswow64/"
+done
+```
+
+### 3. Launch the Game
+```bash
+export VK_ICD_FILENAMES="${ACCELVK_DIR}/accelvk_icd.json"
+export DYLD_FALLBACK_LIBRARY_PATH="${ACCELVK_DIR}:${WORK_DIR}/CrossOver/lib:/usr/lib"
+export WINEDLLOVERRIDES="d3d12,d3d12core=n;dxgi,d3d11=n"
+
+# Optional: print probed GPU topology on startup
+export ACCELVK_INFO_LOG=1
+
+"${WINE_BIN}" "/path/to/game.exe" -dx12
+```
+
+> **Note**: Native out-of-the-box integration with the **Port86** launcher is planned for a future release so macOS users will be able to select AccelVK directly without manual Wine/DLL setup.
 
 ---
 
