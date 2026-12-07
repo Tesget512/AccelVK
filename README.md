@@ -1,16 +1,112 @@
 # AccelVK
 
-`AccelVK` 是一个探索性底层图形驱动工程项目，旨在研究并评估在 **x86_64 macOS** 平台上基于系统私有 `IOAccelerator` ABI，直接面向 **AMD RDNA1/2（及 GCN）** 显卡实现纯用户态原生 Vulkan（Mesa `RADV` + `ACO`）驱动的真实工程可行性与边界。
+**Native Pure-User-Space Vulkan 1.4 Driver (Mesa RADV + ACO) for AMD GPUs on macOS x86_64 — Zero `Metal.framework`, Zero Kext.**
 
-## 项目定位
+AccelVK runs upstream Mesa **RADV + ACO** directly on macOS x86_64 by implementing a Clean-Room `winsys/ioaccel` backend over macOS's built-in `IOAccelerator` user-client ABI and a zero-copy GPU-direct `IOSurface` + `CALayer` WSI — completely bypassing `Metal.framework`, `MoltenVK`, and `D3DMetal` while keeping stock macOS kernel drivers (`AMDRadeonX6000.kext`) untouched.
 
-- **核心路线（路线 1：`IOAccel → Mesa RADV`）**：复用 macOS 现有 `AMDRadeonX6000.kext` 负责硬件初始化、显示输出、电源与内存管理，在纯用户态通过 `IOAccelerator` IOKit 接口直接提交 RDNA2 PM4 命令包，绕开 Metal 3 功能缺口，构建原生 Vulkan 1.3 栈。
-- **对照评估（路线 2：用户态扩展 Metal 3）**：同步审计 `AMDRadeonX6000MTLDriver` 与 `MTLCompilerService` 内部实现边界，判定用户态补丁/隐藏开关是否具备实用价值。
+---
 
-## 当前阶段
+## Architecture Overview
 
-- **Gate 0（纯只读静态逆向可行性审计）**：已完成立项初始化，正在执行只读逆向取证与 Go/No-Go 判决，详见 [docs/GATE0_FEASIBILITY_AUDIT.md](docs/GATE0_FEASIBILITY_AUDIT.md)。
+```
+Vulkan 1.4 App  /  Windows DX12 Game (Wine + vkd3d-proton 3.2)
+                          │
+                          ▼
+            Khronos Vulkan-Loader (libvulkan.1.dylib)
+                          │
+                          ▼
+       AccelVK ICD (libvulkan_radeon.dylib — Mesa RADV + ACO)
+         ├── src/winsys_ioaccel/   (PM4 / SDMA / 4 MiB Slab / MTLEvent Timeline)
+         └── src/wsi_macos/        (Zero-copy IOSurface + CALayer + KHR_present_wait)
+                          │
+                          ▼  (PrivateFramework IOAccelerator — ZERO Metal.framework)
+               macOS AMDRadeonX6000.kext (Stock Kernel Driver)
+                          │
+                          ▼
+                  AMD RDNA2 / RDNA1 Hardware
+```
 
-## 行为红线与工程规范
+For full design details (IOAccelerator ABI, 4 MiB Slab Suballocator, `IOAccelResourceGroup` residency contract, native 64-bit `IOAccelMTLEvent` timeline semaphores, shared-ring GFX state-restore postamble, and zero-copy WSI), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/GATE3A_WINSYS_ABI.md](docs/GATE3A_WINSYS_ABI.md).
 
-本项目严格遵守 Clean-Room 互操作性逆向规范与主机 GPU 安全熔断规则，所有贡献与自动化代理必须遵守 [AGENTS.md](AGENTS.md)。
+---
+
+## GPU Support Matrix
+
+| Family | macOS Kernel Driver | Target Silicon / Examples | Status |
+|---|---|---|---|
+| **RDNA2 (GFX10.3)** | `AMDRadeonX6000.kext` | **Navi 22** (RX 6700 / 6700 XT / 6750 XT / **6750 GRE 12GB**) | **Verified on Hardware** |
+| **RDNA2 (GFX10.3)** | `AMDRadeonX6000.kext` | **Navi 21** (RX 6800 / 6800 XT / 6900 XT / W6800), **Navi 23** (RX 6600 / 6650 XT / W6600), **Navi 24** (RX 6400 / 6500 XT / W6400) | **Supported (Auto-Topology, 8-SA `cu_masks`)** |
+| **RDNA1 (GFX10.1)** | `AMDRadeonX6000.kext` | **Navi 10** (RX 5700 / 5700 XT / W5700), **Navi 12** (Pro 5600M), **Navi 14** (RX 5500 XT / 5300) | **Experimental** (PCI table + GFX10.1 restore IB implemented; pending hardware verification) |
+| **Vega (GFX9)** | `AMDRadeonX5000.kext` | Vega 10 / Vega 20 | **Roadmap Stub** (`kBackendX5000Stub`; awaits on-device ABI audit) |
+| **Polaris (GFX8)** | `AMDRadeonX4000.kext` | Polaris 10 / 11 / 12 | **Roadmap Stub** (`kBackendX4000Stub`; awaits on-device ABI audit) |
+
+Multi-GPU and eGPU systems are supported via automatic IORegistry enumeration and `ACCELVK_GPU_INDEX=<N>`.
+
+---
+
+## Verified Benchmarks & Conformance (RX 6750 GRE 12GB, macOS x86_64)
+
+Testbed: Intel Core i5-13490F, 16 GB RAM, AMD Radeon RX 6750 GRE 12GB (`CHIP_NAVI22`, PCIe Gen4 x16, 256 MB Small BAR), macOS `26.7.2` (Build `25G332`), `vkd3d-proton 3.2`, zero `Metal.framework` linkage (`otool -L` verified), **`recoveryCount: 0 -> 0`** throughout.
+
+| Workload | Result | Notes |
+|---|---|---|
+| **vkd3d-proton DX12 Conformance (Gate 5A 6/6)** | **6/6 PASS (0 failures)** | `16,777,926` assertions (`test_create_fence`, `test_renderpass_rendering`, `test_multisample_resolve_strongly_typed`, `test_instance_id_dxil`, `test_shader_sm66_is_helper_lane`, `test_fp16_rounding_behavior_legacy`) |
+| **DX12 `hello_triangle.exe` (120 / 10,000 frames)** | **1,687.9 / 2,090.3 fps** | WSI zero-copy `IOSurface` + `VK_KHR_present_wait` (`Ensure maximum latency of 3 frames with KHR_present_wait`) |
+| **Black Myth: Wukong Benchmark Tool (2-min 3D)** | **Average 42 FPS** (Max 83 / Min 14 / Low 5th 34 FPS) | `2048×1152` High preset, FSR 93, Frame Generation On, DX12 On, DCC On, `dmashaders` Private VRAM On, zero desktop UI artifacts, `recoveryCount: 0 -> 0` |
+
+---
+
+## Building from Source
+
+### Prerequisites
+- macOS x86_64 with Xcode Command Line Tools (`DEVELOPER_DIR=/Library/Developer/CommandLineTools`)
+- `meson`, `ninja`, `cmake`, `python3` (with `mako`, `pyyaml`), `glslangValidator`, `zstd`, `pkg-config`
+
+### Build & Package
+```bash
+# 1. Fetch pinned upstream Mesa (237a6ae) + Khronos Vulkan-Loader, apply macOS patch, and build
+./scripts/build_radv_macos.sh --with-loader
+
+# 2. Package self-contained dist/AccelVK-macos-x86_64/ (@loader_path relocated, zero Metal/host paths)
+./scripts/package_release.sh
+# Or via Make:
+make radv && make release
+```
+
+---
+
+## Running Applications
+
+### Native macOS Vulkan Apps
+```bash
+export ACCELVK_DIR="$PWD/dist/AccelVK-macos-x86_64"
+export VK_ICD_FILENAMES="${ACCELVK_DIR}/accelvk_icd.json"
+export DYLD_FALLBACK_LIBRARY_PATH="${ACCELVK_DIR}:/usr/lib"
+./your_vulkan_app
+```
+
+### Windows DX12 Applications via Wine + `vkd3d-proton`
+1. Point Wine's Vulkan loader library slot (`libvulkan.1.dylib` / `libMoltenVK.dylib`) to `${ACCELVK_DIR}/libvulkan.1.dylib`.
+2. Install `vkd3d-proton` (`d3d12.dll`, `d3d12core.dll`) and `dxvk` (`dxgi.dll`) into the Wine prefix.
+3. Export `VK_ICD_FILENAMES="${ACCELVK_DIR}/accelvk_icd.json"` and `DYLD_FALLBACK_LIBRARY_PATH="${ACCELVK_DIR}:/usr/lib"`.
+
+---
+
+## Runtime Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `ACCELVK_GPU_INDEX` | unset (all) | Expose only AMD GPU index `N` (`0, 1, ...`) on multi-GPU / eGPU systems |
+| `ACCELVK_INFO_LOG` | `0` | Set `1` to log probed PCI ID, architecture, CU/TCC/RB topology, `GB_ADDR_CONFIG`, and `address32_hi` |
+| `ACCELVK_NO_DMASHADERS` | `0` | Set `1` to keep RADV shader arenas in GTT instead of Private VRAM (enabled by default on macOS) |
+| `ACCELVK_WSI_STATS` | `0` | Set `1` to print 1 Hz WSI presentation FPS and swapchain lifecycle summaries |
+| `ACCELVK_PERF_STATS` | `0` | Set `1` to print 2-second Winsys (`submits/s`, `empty_submits/s`, `avg_rsrc`, `cq_submit_ms`) & WSI latency telemetry |
+| `ACCELVK_WSI_DUMP_DIR` | unset | Optional directory for lossless raw BGRA frame captures (`ACCELVK_WSI_DUMP_COUNT`, `ACCELVK_WSI_DUMP_STRIDE`, `ACCELVK_WSI_DUMP_TRIGGER`) |
+
+---
+
+## Licensing & Clean-Room Compliance
+
+- **Self-Authored Code (`src/`, `probes/`, `scripts/`, `Makefile`)**: Licensed under **GNU General Public License v3.0 only (`GPL-3.0-only`)**. See [LICENSE](LICENSE).
+- **Upstream Mesa Patch (`patches/mesa/0001-radv-macos-ioaccel-winsys.patch`)**: Licensed under upstream Mesa's **MIT** license (unidirectionally compatible with GPL-3.0). Combined binary distributions (`libvulkan_radeon.dylib`) are distributed under **GPL-3.0-only**.
+- **Clean-Room Interoperability Policy**: All code in AccelVK is developed strictly from public AMD ISA/PM4 documentation, upstream MIT-licensed Mesa, and objective ABI interoperability facts. No Apple closed-source decompiled code or incompatible/restricted-license third-party code is included, and no macOS system files, kexts, SIP protections, or entitlements are modified or bypassed. See [AGENTS.md](AGENTS.md).

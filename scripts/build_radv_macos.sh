@@ -1,24 +1,43 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# AccelVK — Reproducible Headless Mesa RADV + ACO (winsys/ioaccel) Builder for macOS x86_64
+# AccelVK — Reproducible Mesa RADV + ACO (winsys/ioaccel) & Khronos Vulkan-Loader Builder for macOS x86_64
 # Zero Metal.framework dependency, zero LLVM dependency.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 MESA_DIR="${ROOT_DIR}/third_party/mesa"
+VK_HEADERS_DIR="${ROOT_DIR}/third_party/Vulkan-Headers"
+VK_LOADER_DIR="${ROOT_DIR}/third_party/Vulkan-Loader"
 BUILD_DIR="${ROOT_DIR}/build/mesa"
+VK_LOADER_BUILD="${ROOT_DIR}/build/vulkan-loader"
+VK_SDK_STAGE="${ROOT_DIR}/build/vulkan-sdk"
 VENV_DIR="${ROOT_DIR}/build/venv"
 GLSLANG_DIR="${ROOT_DIR}/build/tools/glslang"
 PATCH_FILE="${ROOT_DIR}/patches/mesa/0001-radv-macos-ioaccel-winsys.patch"
 
+# Pinned upstream revisions verified with patches/mesa/0001-radv-macos-ioaccel-winsys.patch
+MESA_COMMIT="${ACCELVK_MESA_COMMIT:-237a6ae3ac5b6217c9011d62b8f04e042ec51674}"
+VULKAN_HEADERS_TAG="${ACCELVK_VK_HEADERS_TAG:-v1.4.370}"
+VULKAN_LOADER_COMMIT="${ACCELVK_VK_LOADER_COMMIT:-bf0cf9b0c9e662d25f17bc4f00e2ffeef2944d07}"
+
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Library/Developer/CommandLineTools}"
 export PATH="${VENV_DIR}/bin:${GLSLANG_DIR}/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
 
-if [ ! -d "${MESA_DIR}/.git" ]; then
-    echo "[AccelVK] Shallow-cloning upstream Mesa into ${MESA_DIR}..."
-    mkdir -p "$(dirname "${MESA_DIR}")"
-    git clone --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "${MESA_DIR}"
-fi
+clone_pinned_commit() {
+    local url="$1"
+    local dir="$2"
+    local rev="$3"
+    if [ ! -d "${dir}/.git" ]; then
+        echo "[AccelVK] Fetching ${url} @ ${rev} into ${dir}..."
+        mkdir -p "${dir}"
+        git -C "${dir}" init -q
+        git -C "${dir}" remote add origin "${url}"
+        git -C "${dir}" fetch --depth 1 origin "${rev}"
+        git -C "${dir}" checkout -q FETCH_HEAD
+    fi
+}
+
+clone_pinned_commit "https://gitlab.freedesktop.org/mesa/mesa.git" "${MESA_DIR}" "${MESA_COMMIT}"
 
 if git -C "${MESA_DIR}" apply --check "${PATCH_FILE}" 2>/dev/null; then
     echo "[AccelVK] Applying ${PATCH_FILE}..."
@@ -29,8 +48,9 @@ fi
 
 echo "[AccelVK] Syncing src/winsys_ioaccel & src/wsi_macos into Mesa tree..."
 mkdir -p "${MESA_DIR}/src/amd/vulkan/winsys/ioaccel" "${MESA_DIR}/src/amd/vulkan/wsi_macos"
-cp "${ROOT_DIR}"/src/winsys_ioaccel/* "${MESA_DIR}/src/amd/vulkan/winsys/ioaccel/"
-cp "${ROOT_DIR}"/src/wsi_macos/* "${MESA_DIR}/src/amd/vulkan/wsi_macos/"
+cp -f "${ROOT_DIR}"/src/winsys_ioaccel/*.h "${ROOT_DIR}"/src/winsys_ioaccel/*.c \
+      "${MESA_DIR}/src/amd/vulkan/winsys/ioaccel/"
+cp -f "${ROOT_DIR}"/src/wsi_macos/*.m "${MESA_DIR}/src/amd/vulkan/wsi_macos/"
 
 if [ ! -f "${BUILD_DIR}/build.ninja" ]; then
     echo "[AccelVK] Configuring headless Mesa RADV + ACO via Meson..."
@@ -50,10 +70,30 @@ fi
 echo "[AccelVK] Building libvulkan_radeon.dylib..."
 ninja -C "${BUILD_DIR}" src/amd/vulkan/libvulkan_radeon.dylib
 
+if [ "${1:-}" = "--with-loader" ] || [ ! -f "${VK_LOADER_BUILD}/loader/libvulkan.1.dylib" ]; then
+    clone_pinned_commit "https://github.com/KhronosGroup/Vulkan-Headers.git" "${VK_HEADERS_DIR}" "${VULKAN_HEADERS_TAG}"
+    clone_pinned_commit "https://github.com/KhronosGroup/Vulkan-Loader.git" "${VK_LOADER_DIR}" "${VULKAN_LOADER_COMMIT}"
+
+    if [ ! -f "${VK_SDK_STAGE}/include/vulkan/vulkan.h" ]; then
+        echo "[AccelVK] Staging Vulkan-Headers (${VULKAN_HEADERS_TAG})..."
+        cmake -S "${VK_HEADERS_DIR}" -B "${ROOT_DIR}/build/vulkan-headers" \
+            -DCMAKE_INSTALL_PREFIX="${VK_SDK_STAGE}"
+        cmake --install "${ROOT_DIR}/build/vulkan-headers"
+    fi
+    if [ ! -f "${VK_LOADER_BUILD}/loader/libvulkan.1.dylib" ]; then
+        echo "[AccelVK] Building Khronos Vulkan-Loader (${VULKAN_LOADER_COMMIT})..."
+        cmake -S "${VK_LOADER_DIR}" -B "${VK_LOADER_BUILD}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVULKAN_HEADERS_INSTALL_DIR="${VK_SDK_STAGE}" \
+            -DBUILD_TESTS=OFF
+        cmake --build "${VK_LOADER_BUILD}"
+    fi
+fi
+
 echo "[AccelVK] Verifying zero Metal.framework linkage..."
 otool -L "${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib"
-if otool -L "${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib" | grep -qi Metal; then
-    echo "ERROR: Unexpected Metal.framework linkage detected!" >&2
+if otool -L "${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib" | grep -qiE "Metal|MoltenVK|D3DMetal"; then
+    echo "ERROR: Unexpected Metal/MoltenVK/D3DMetal linkage detected!" >&2
     exit 1
 fi
 echo "[AccelVK] Build OK: ${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib"

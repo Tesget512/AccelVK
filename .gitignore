@@ -33,3 +33,8 @@ dumps/
 *~
 compile_commands.json
 .cache/
+
+# Runtime caches, logs & raw dumps
+vkd3d-proton*.cache
+*.log
+*.bgra

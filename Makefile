@@ -13,12 +13,15 @@ GATE3B_BIN := $(BUILD_DIR)/gate3b_vk_compute_smoke
 GATE4A_BIN := $(BUILD_DIR)/gate4a_vk_triangle_offscreen
 GATE4B_BIN := $(BUILD_DIR)/gate4b_vk_window_triangle
 
-.PHONY: all radv clean
+.PHONY: all radv release clean
 
 all: $(GATE1_BIN) $(GATE2_BIN) $(GATE3A_BIN) $(GATE3B_BIN) $(GATE4A_BIN) $(GATE4B_BIN)
 
 radv:
 	./scripts/build_radv_macos.sh
+
+release:
+	./scripts/package_release.sh
 
 $(GATE1_BIN): probes/gate1_pm4_write_data.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)

@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WINE_TEST_DIR="${ROOT_DIR}/build/wine-test"
 WINE_BIN="${WINE_TEST_DIR}/wine/bin/wine"
 WINESERVER_BIN="${WINE_TEST_DIR}/wine/bin/wineserver"
-D3D12_EXE="${D3D12_EXE:-/Users/tesget/Documents/GPTK_For_x86/build/suites/vkd3d-conformance/d3d12.exe}"
+D3D12_EXE="${D3D12_EXE:-${ROOT_DIR}/build/vkd3d-conformance/d3d12.exe}"
 LOG_DIR="${ROOT_DIR}/build/gate5a-logs"
 TIMEOUT_SEC="${GATE5A_TIMEOUT_SEC:-30}"
 
