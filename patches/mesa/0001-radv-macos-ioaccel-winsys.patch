@@ -33,7 +33,7 @@ index 35ac568..14656da 100644
  # The SIMD path in addrlib only supports x86 and Aarch64 (NEON).
  if host_machine.cpu_family() in ['x86', 'x86_64', 'aarch64']
 diff --git a/src/amd/common/ac_cmdbuf.c b/src/amd/common/ac_cmdbuf.c
-index ea67cbf..25a359b 100644
+index ea67cbf..3912c79 100644
 --- a/src/amd/common/ac_cmdbuf.c
 +++ b/src/amd/common/ac_cmdbuf.c
 @@ -58,8 +58,11 @@ gfx10_init_compute_preamble_state(const struct ac_preamble_state *state,
@@ -60,11 +60,28 @@ index ea67cbf..25a359b 100644
     const unsigned cu_mask_ps = info->gfx_level >= GFX10_3 ? ac_gfx103_get_cu_mask_ps(info) : ~0u;
     ac_pm4_set_reg(pm4, R_00B01C_SPI_SHADER_PGM_RSRC3_PS,
                    ac_apply_cu_en(S_00B01C_CU_EN(cu_mask_ps) |
-@@ -489,26 +497,36 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
+@@ -477,8 +485,6 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
+    ac_pm4_set_reg(pm4, R_00B2CC_SPI_SHADER_USER_ACCUM_ESGS_1, 0);
+    ac_pm4_set_reg(pm4, R_00B2D0_SPI_SHADER_USER_ACCUM_ESGS_2, 0);
+    ac_pm4_set_reg(pm4, R_00B2D4_SPI_SHADER_USER_ACCUM_ESGS_3, 0);
+-   ac_pm4_set_reg(pm4, R_00B324_SPI_SHADER_PGM_HI_ES,
+-                  S_00B324_MEM_BASE(info->address32_hi >> 8));
+ 
+    ac_pm4_set_reg(pm4, R_00B41C_SPI_SHADER_PGM_RSRC3_HS,
+                   ac_apply_cu_en(S_00B41C_CU_EN(0xffff) | S_00B41C_WAVE_LIMIT(0x3F),
+@@ -487,28 +493,44 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
+    ac_pm4_set_reg(pm4, R_00B4CC_SPI_SHADER_USER_ACCUM_LSHS_1, 0);
+    ac_pm4_set_reg(pm4, R_00B4D0_SPI_SHADER_USER_ACCUM_LSHS_2, 0);
     ac_pm4_set_reg(pm4, R_00B4D4_SPI_SHADER_USER_ACCUM_LSHS_3, 0);
++#endif
++
++   /* Always program high shader VA base bits (0 on 40-bit user VAs) so per-draw
++    * 1-dword PGM_LO_ES/LS binds never inherit stale upper address bytes on shared GFX.
++    */
++   ac_pm4_set_reg(pm4, R_00B324_SPI_SHADER_PGM_HI_ES,
++                  S_00B324_MEM_BASE(info->address32_hi >> 8));
     ac_pm4_set_reg(pm4, R_00B524_SPI_SHADER_PGM_HI_LS,
                    S_00B524_MEM_BASE(info->address32_hi >> 8));
-+#endif
  
     /* Context registers. */
 -   if (info->gfx_level >= GFX11) {
@@ -102,7 +119,7 @@ index ea67cbf..25a359b 100644
        ac_pm4_set_reg(pm4, R_028A8C_VGT_PRIMITIVEID_RESET, 0);
        ac_pm4_set_reg(pm4, R_028AB4_VGT_REUSE_OFF, 0);
        ac_pm4_set_reg(pm4, R_028C40_PA_SC_SHADER_CONTROL, 0);
-@@ -526,8 +544,11 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
+@@ -526,8 +548,11 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
                    S_02807C_Z_RD_POLICY(zs_read_policy) |
                    S_02807C_S_RD_POLICY(zs_read_policy) |
                    S_02807C_HTILE_RD_POLICY(htile_read_policy));
@@ -114,7 +131,7 @@ index ea67cbf..25a359b 100644
  
     ac_pm4_set_reg(pm4, R_028410_CB_RMI_GL2_CACHE_CONTROL,
                    (info->gfx_level >= GFX11 ?
-@@ -552,7 +573,7 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
+@@ -552,7 +577,7 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
                    S_028830_SMALL_PRIM_FILTER_ENABLE(1));
  
     ac_pm4_set_reg(pm4, R_028A18_VGT_HOS_MAX_TESS_LEVEL, fui(64));
@@ -123,7 +140,7 @@ index ea67cbf..25a359b 100644
        ac_pm4_set_reg(pm4, R_028A1C_VGT_HOS_MIN_TESS_LEVEL, fui(0));
     ac_pm4_set_reg(pm4, R_028AAC_VGT_ESGS_RING_ITEMSIZE, 1);
     ac_pm4_set_reg(pm4, R_028B50_VGT_TESS_DISTRIBUTION,
-@@ -608,10 +629,12 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
+@@ -608,10 +633,12 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
     ac_pm4_set_reg(pm4, R_030964_GE_MAX_VTX_INDX, ~0);
     ac_pm4_set_reg(pm4, R_030968_VGT_INSTANCE_BASE_ID, 0);
     ac_pm4_set_reg(pm4, R_03097C_GE_STEREO_CNTL, 0);
@@ -655,7 +672,7 @@ index fbf31ce..9d6d83a 100644
  void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
  
 diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
-index 4365607..048dff3 100644
+index 4365607..54ae4c7 100644
 --- a/src/amd/vulkan/radv_queue.c
 +++ b/src/amd/vulkan/radv_queue.c
 @@ -698,9 +698,11 @@ radv_emit_graphics(struct radv_device *device, struct radv_cmd_stream *cs)
@@ -670,17 +687,6 @@ index 4365607..048dff3 100644
  
        if (has_clear_state) {
           ac_pm4_cmd_add(pm4, PKT3(PKT3_CLEAR_STATE, 0, 0));
-@@ -728,8 +730,10 @@ radv_emit_graphics(struct radv_device *device, struct radv_cmd_stream *cs)
-    if (pdev->info.gfx_level <= GFX8)
-       ac_pm4_set_reg(pm4, R_00B324_SPI_SHADER_PGM_HI_ES, S_00B324_MEM_BASE(pdev->info.address32_hi >> 8));
- 
-+#ifndef __APPLE__
-    if (pdev->info.gfx_level < GFX11)
-       ac_pm4_set_reg(pm4, R_00B124_SPI_SHADER_PGM_HI_VS, S_00B124_MEM_BASE(pdev->info.address32_hi >> 8));
-+#endif
- 
-    if (pdev->info.gfx_level >= GFX10) {
-       /* Vulkan doesn't support user edge flags and it also doesn't
 diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
 index a03c6fc..4921c5b 100644
 --- a/src/amd/vulkan/radv_wsi.c

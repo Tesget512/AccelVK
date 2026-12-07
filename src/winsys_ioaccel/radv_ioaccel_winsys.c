@@ -333,8 +333,11 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
 
    info->has_timeline_syncobj = true;  /* Mesa vk_sync_timeline emulates timeline on top of radv_ioaccel_sync_type */
    info->has_vm_always_valid = true;   /* All live BOs are always included in IOAccelResourceGroup lists */
+   info->spi_cu_en = ~0u;              /* Enable all active CUs in ac_apply_cu_en() (VS/GS/NGG/PS/Compute) */
+   info->spi_cu_en_has_effect = false;
 
    ac_fill_hw_info(info, &dev_info);
+   info->se_tile_repeat = 32u * info->max_se;
 
    struct amdgpu_gpu_info amdinfo;
    memset(&amdinfo, 0, sizeof(amdinfo));
