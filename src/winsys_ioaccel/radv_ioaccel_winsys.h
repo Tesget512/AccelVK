@@ -270,6 +270,10 @@ struct radv_ioaccel_winsys {
    /* Pre-recorded GFX10.3 postamble IB restoring shared-ring persistent registers for Metal/WindowServer */
    struct radv_ioaccel_bo *gfx_restore_ib;
    uint32_t gfx_restore_ib_cdw;
+
+   /* Pre-recorded 64-byte (16-DW) NOP IBs for pure-sync (num_ibs == 0) async MTLEvent relays */
+   struct radv_ioaccel_bo *nop_ib_gfx;
+   struct radv_ioaccel_bo *nop_ib_sdma;
 };
 
 struct radv_ioaccel_ctx {

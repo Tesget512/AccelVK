@@ -492,30 +492,35 @@ cs_mono_ns(void)
 
 static void
 cs_perf_record(uint32_t rsrc_count, uint64_t bp_ns, uint64_t snap_ns, uint64_t shmem_ns,
-               uint64_t cq_ns, uint64_t total_ns, bool pool_hit)
+               uint64_t cq_ns, uint64_t total_ns, bool pool_hit, bool is_empty_sync)
 {
    static pthread_mutex_t pmtx = PTHREAD_MUTEX_INITIALIZER;
-   static uint64_t last_ns = 0, count = 0, rsrc_sum = 0, hits = 0;
+   static uint64_t last_ns = 0, count = 0, empty_count = 0, rsrc_sum = 0, hits = 0;
    static uint64_t bp_sum = 0, snap_sum = 0, shmem_sum = 0, cq_sum = 0, tot_sum = 0;
 
    uint64_t now = cs_mono_ns();
    pthread_mutex_lock(&pmtx);
    if (last_ns == 0)
       last_ns = now;
-   count++;
-   rsrc_sum += rsrc_count;
-   if (pool_hit)
-      hits++;
-   bp_sum += bp_ns;
-   snap_sum += snap_ns;
-   shmem_sum += shmem_ns;
-   cq_sum += cq_ns;
-   tot_sum += total_ns;
+   if (is_empty_sync)
+      empty_count++;
+   if (rsrc_count > 0) {
+      count++;
+      rsrc_sum += rsrc_count;
+      if (pool_hit)
+         hits++;
+      bp_sum += bp_ns;
+      snap_sum += snap_ns;
+      shmem_sum += shmem_ns;
+      cq_sum += cq_ns;
+      tot_sum += total_ns;
+   }
    double win = (double)(now - last_ns) / 1e9;
    if (win >= 2.0 && count > 0) {
       fprintf(stderr,
-              "radv-perf-cs: submits/s=%.1f avg_rsrc=%.1f shmem_alloc_ms=%.3f bo_snap_ms=%.3f cq_submit_ms=%.3f bp_wait_ms=%.3f total_ms=%.3f pool_hit=%.0f%% (n=%llu)\n",
+              "radv-perf-cs: submits/s=%.1f empty_submits/s=%.1f avg_rsrc=%.1f shmem_alloc_ms=%.3f bo_snap_ms=%.3f cq_submit_ms=%.3f bp_wait_ms=%.3f total_ms=%.3f pool_hit=%.0f%% (n=%llu)\n",
               (double)count / win,
+              (double)empty_count / win,
               (double)rsrc_sum / (double)count,
               (double)shmem_sum / 1e6 / (double)count,
               (double)snap_sum / 1e6 / (double)count,
@@ -526,6 +531,7 @@ cs_perf_record(uint32_t rsrc_count, uint64_t bp_ns, uint64_t snap_ns, uint64_t s
               (unsigned long long)count);
       last_ns = now;
       count = 0;
+      empty_count = 0;
       rsrc_sum = 0;
       hits = 0;
       bp_sum = snap_sum = shmem_sum = cq_sum = tot_sum = 0;
@@ -539,17 +545,18 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
                 uint32_t wait_ev_count, const radv_ioaccel_mtlevent_t *wait_evs, const uint64_t *wait_vals,
                 uint32_t sig_ev_count, const radv_ioaccel_mtlevent_t *sig_evs, const uint64_t *sig_vals,
                 uint32_t cpu_sig_count, struct radv_ioaccel_sync_state **cpu_sig_states,
-                const uint64_t *cpu_sig_gens)
+                const uint64_t *cpu_sig_gens, bool is_nop_sync)
 {
    struct radv_ioaccel_winsys *ws = ctx->ws;
    bool perf = cs_perf_enabled();
    uint64_t t_all0 = perf ? cs_mono_ns() : 0;
 
-   /* Backpressure on GFX queue (ip=0) so in-flight submissions never pile up and
+   /* Backpressure on real GFX work (ip=0) so in-flight submissions never pile up and
     * starve WindowServer preemption or trip Apple's 6-second watchdog.
+    * Pure-sync NOP relays carry zero GPU draw load and bypass backpressure stalls.
     */
    uint64_t t_bp0 = perf ? t_all0 : 0;
-   if (ip == AMD_IP_GFX) {
+   if (ip == AMD_IP_GFX && !is_nop_sync) {
       struct timespec ts;
       clock_gettime(CLOCK_REALTIME, &ts);
       ts.tv_sec += 2;
@@ -863,7 +870,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    }
    if (perf && kr == kIOReturnSuccess) {
       cs_perf_record(rsrc_count, t_bp1 - t_bp0, t_snap1 - t_snap0,
-                     t_sh1 - t_sh0, t_cq1 - t_cq0, t_cq1 - t_all0, kcmd_hit && seg_hit);
+                     t_sh1 - t_sh0, t_cq1 - t_cq0, t_cq1 - t_all0, kcmd_hit && seg_hit, is_nop_sync);
    }
    if (kr != kIOReturnSuccess) {
       fprintf(stderr, "radv-ioaccel: IOAccelCommandQueueSubmitCommandBuffers failed: 0x%x\n", kr);
@@ -913,45 +920,70 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    append_cs_list(submit->cs_array, submit->cs_count, &ibs, &num_ibs, &cap_ibs);
    append_cs_list(submit->postamble_cs, submit->postamble_count, &ibs, &num_ibs, &cap_ibs);
 
-   /* Empty submission (e.g. vkQueueWaitIdle or pure fence/semaphore signal):
-    * Wait for any pending work on this queue + wait syncs, then signal all output syncs.
+   /* Empty submission handling:
+    * - Pure vkQueueWaitIdle (wait_count == 0 && signal_count == 0): drain queue via ctx_wait_idle().
+    * - Pure sync relay (wait_count > 0 || signal_count > 0, e.g. D3D12 Queue::Signal/Wait for
+    *   UE5 / FSR3 cross-queue timeline handoff): enqueue an asynchronous 16-DW NOP IB carrying
+    *   all GPU wait/signal MTLEvents without draining the queue or appending gfx_restore_ib.
     */
+   bool is_nop_sync = false;
+   struct submit_ib_desc nop_ib_desc;
    if (num_ibs == 0) {
-      free(ibs);
-      for (uint32_t i = 0; i < wait_count; i++) {
-         struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(waits[i].sync);
-         if (st) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 5;
-            pthread_mutex_lock(&st->mtx);
-            if (st->is_timeline) {
-               uint64_t wv = waits[i].wait_value;
-               while (wv > 0 && st->value < wv) {
-                  if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)
-                     break;
+      if (wait_count == 0 && signal_count == 0) {
+         free(ibs);
+         if (!ws->base.ctx_wait_idle(_ctx, ip, submit->queue_index))
+            return VK_ERROR_DEVICE_LOST;
+         return VK_SUCCESS;
+      }
+
+      struct radv_ioaccel_bo *nop_bo = (ip == AMD_IP_SDMA) ? ws->nop_ib_sdma : ws->nop_ib_gfx;
+      if (nop_bo) {
+         free(ibs);
+         nop_ib_desc.channel_idx = ip_to_ioaccel_channel(ip);
+         nop_ib_desc.va = nop_bo->base.va;
+         nop_ib_desc.cdw = 16u;
+         nop_ib_desc.rsrc_id = nop_bo->rsrc_id;
+         ibs = &nop_ib_desc;
+         num_ibs = 1;
+         cap_ibs = 1;
+         is_nop_sync = true;
+      } else {
+         free(ibs);
+         for (uint32_t i = 0; i < wait_count; i++) {
+            struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(waits[i].sync);
+            if (st) {
+               struct timespec ts;
+               clock_gettime(CLOCK_REALTIME, &ts);
+               ts.tv_sec += 5;
+               pthread_mutex_lock(&st->mtx);
+               if (st->is_timeline) {
+                  uint64_t wv = waits[i].wait_value;
+                  while (wv > 0 && st->value < wv) {
+                     if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)
+                        break;
+                  }
+               } else {
+                  uint64_t wait_gen = st->gen;
+                  while (!st->signaled && st->gen == wait_gen) {
+                     if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)
+                        break;
+                  }
                }
-            } else {
-               uint64_t wait_gen = st->gen;
-               while (!st->signaled && st->gen == wait_gen) {
-                  if (pthread_cond_timedwait(&st->cond, &st->mtx, &ts) == ETIMEDOUT)
-                     break;
-               }
+               pthread_mutex_unlock(&st->mtx);
+               radv_ioaccel_sync_state_unref(st);
             }
-            pthread_mutex_unlock(&st->mtx);
-            radv_ioaccel_sync_state_unref(st);
          }
-      }
-      if (!ws->base.ctx_wait_idle(_ctx, ip, submit->queue_index))
-         return VK_ERROR_DEVICE_LOST;
-      for (uint32_t i = 0; i < signal_count; i++) {
-         struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(signals[i].sync);
-         if (st) {
-            radv_ioaccel_sync_state_signal_cpu(st, signals[i].signal_value);
-            radv_ioaccel_sync_state_unref(st);
+         if (!ws->base.ctx_wait_idle(_ctx, ip, submit->queue_index))
+            return VK_ERROR_DEVICE_LOST;
+         for (uint32_t i = 0; i < signal_count; i++) {
+            struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(signals[i].sync);
+            if (st) {
+               radv_ioaccel_sync_state_signal_cpu(st, signals[i].signal_value);
+               radv_ioaccel_sync_state_unref(st);
+            }
          }
+         return VK_SUCCESS;
       }
-      return VK_SUCCESS;
    }
 
    /* Prepare GPU Wait Events for unsignaled waits that have a live pending GPU MTLEvent */
@@ -1032,13 +1064,12 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             st->gen++;
             target_tag = st->gen;
             st->signaled = false;
+            st->ev_pending = false;
             if (st->has_ev) {
                st->ev_val++;
                sig_evs[sig_ev_count] = st->ev;
                sig_vals[sig_ev_count] = st->ev_val;
                sig_ev_count++;
-            } else {
-               st->ev_pending = false;
             }
          }
          pthread_mutex_unlock(&st->mtx);
@@ -1048,11 +1079,27 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       }
    }
 
-   /* Append pre-recorded GFX10.3 Apple/Metal state-restore postamble IB at the tail of every
-    * GFX submission so shared [00] HWChannel: GFX never leaks RADV-dirty persistent registers
-    * (e.g. SPI_INTERP_CONTROL_0, TA_BC_BASE_ADDR, VGT_SHADER_STAGES_EN) into WindowServer.
+   /* Pure-sync wait where every wait sync is already satisfied and nothing needs signaling:
+    * skip the kernel submit trap completely while still recording empty_submits telemetry.
     */
-   if (ip == AMD_IP_GFX && num_ibs > 0 && ws->gfx_restore_ib &&
+   if (is_nop_sync && wait_ev_count == 0 && sig_ev_count == 0 && cpu_sig_count == 0) {
+      if (cs_perf_enabled())
+         cs_perf_record(0, 0, 0, 0, 0, 0, true, true);
+      free(wait_evs);
+      free(wait_vals);
+      free(sig_evs);
+      free(sig_vals);
+      free(cpu_sig_states);
+      free(cpu_sig_gens);
+      return VK_SUCCESS;
+   }
+
+   /* Append pre-recorded GFX10.3 Apple/Metal state-restore postamble IB at the tail of every
+    * real GFX submission so shared [00] HWChannel: GFX never leaks RADV-dirty persistent registers
+    * (e.g. SPI_INTERP_CONTROL_0, TA_BC_BASE_ADDR, VGT_SHADER_STAGES_EN) into WindowServer.
+    * Pure-sync NOP submissions touch zero GPU registers and intentionally omit gfx_restore_ib.
+    */
+   if (!is_nop_sync && ip == AMD_IP_GFX && num_ibs > 0 && ws->gfx_restore_ib &&
        ibs[num_ibs - 1].channel_idx == RADV_IOACCEL_CHANNEL_GFX) {
       if (num_ibs == cap_ibs) {
          unsigned nc = MAX2(8u, cap_ibs * 2u);
@@ -1082,7 +1129,8 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       res = submit_ib_chunk(ctx, ip, ibs + off, cnt,
                             is_first ? wait_ev_count : 0, wait_evs, wait_vals,
                             is_last ? sig_ev_count : 0, sig_evs, sig_vals,
-                            is_last ? cpu_sig_count : 0, cpu_sig_states, cpu_sig_gens);
+                            is_last ? cpu_sig_count : 0, cpu_sig_states, cpu_sig_gens,
+                            is_nop_sync);
       if (res != VK_SUCCESS) {
          if (!is_last) {
             for (uint32_t i = 0; i < cpu_sig_count; i++)
@@ -1099,7 +1147,8 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    free(sig_vals);
    free(cpu_sig_states);
    free(cpu_sig_gens);
-   free(ibs);
+   if (!is_nop_sync)
+      free(ibs);
    return res;
 }
 
@@ -1211,11 +1260,53 @@ radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws)
 
    ws->gfx_restore_ib = bo;
    ws->gfx_restore_ib_cdw = cdw;
+
+   /* Pre-allocate permanent reusable 64-byte (16-DW) NOP IBs for pure-sync (num_ibs == 0)
+    * async MTLEvent submissions (GFX/Compute use PKT3_NOP; SDMA uses 0x00000000).
+    */
+   struct radeon_winsys_bo *nop_gfx_rbo = NULL;
+   if (ws->base.buffer_create(&ws->base, 4096u, 256u, RADEON_DOMAIN_GTT,
+                              RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
+                              RADV_BO_PRIORITY_CS, 0, &nop_gfx_rbo) == VK_SUCCESS && nop_gfx_rbo) {
+      struct radv_ioaccel_bo *nbo = radv_ioaccel_bo(nop_gfx_rbo);
+      uint32_t *nbuf = (uint32_t *)nbo->cpu_ptr;
+      if (nbuf) {
+         nbuf[0] = PKT3(PKT3_NOP, 14, 0);
+         for (uint32_t i = 1; i < 16u; i++)
+            nbuf[i] = 0u;
+         ws->nop_ib_gfx = nbo;
+      } else {
+         ws->base.buffer_destroy(&ws->base, nop_gfx_rbo);
+      }
+   }
+
+   struct radeon_winsys_bo *nop_sdma_rbo = NULL;
+   if (ws->base.buffer_create(&ws->base, 4096u, 256u, RADEON_DOMAIN_GTT,
+                              RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
+                              RADV_BO_PRIORITY_CS, 0, &nop_sdma_rbo) == VK_SUCCESS && nop_sdma_rbo) {
+      struct radv_ioaccel_bo *nbo = radv_ioaccel_bo(nop_sdma_rbo);
+      uint32_t *nbuf = (uint32_t *)nbo->cpu_ptr;
+      if (nbuf) {
+         for (uint32_t i = 0; i < 16u; i++)
+            nbuf[i] = SDMA_NOP_PAD; /* 0x00000000 */
+         ws->nop_ib_sdma = nbo;
+      } else {
+         ws->base.buffer_destroy(&ws->base, nop_sdma_rbo);
+      }
+   }
 }
 
 void
 radv_ioaccel_cs_fini_restore_ib(struct radv_ioaccel_winsys *ws)
 {
+   if (ws->nop_ib_sdma) {
+      ws->base.buffer_destroy(&ws->base, &ws->nop_ib_sdma->base);
+      ws->nop_ib_sdma = NULL;
+   }
+   if (ws->nop_ib_gfx) {
+      ws->base.buffer_destroy(&ws->base, &ws->nop_ib_gfx->base);
+      ws->nop_ib_gfx = NULL;
+   }
    if (ws->gfx_restore_ib) {
       ws->base.buffer_destroy(&ws->base, &ws->gfx_restore_ib->base);
       ws->gfx_restore_ib = NULL;

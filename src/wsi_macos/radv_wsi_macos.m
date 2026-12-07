@@ -75,6 +75,7 @@ struct radv_macos_present_item {
    uint32_t img_idx;
    uint32_t pool_idx;
    uint64_t seq;
+   uint64_t present_id;
    uint64_t submit_ns;
 };
 
@@ -120,6 +121,7 @@ struct radv_macos_swapchain {
    pthread_cond_t seq_cond;
    pthread_cond_t pool_cond;
    pthread_cond_t present_q_cond;
+   pthread_cond_t present_id_cond;
    struct radv_macos_present_box *present_box;
    VkFormat format;
    VkFormat linear_format;
@@ -139,6 +141,8 @@ struct radv_macos_swapchain {
    pthread_t present_thread;
    bool present_thread_started;
    bool present_thread_stop;
+   bool present_lost;
+   uint64_t completed_present_id;
    struct radv_macos_present_item present_q[RADV_MACOS_WSI_PRESENT_Q_CAP];
    uint32_t present_q_head;
    uint32_t present_q_tail;
@@ -433,8 +437,16 @@ present_thread_main(void *arg)
       }
 
       pthread_mutex_lock(&sc->lock);
-      if (res == VK_SUCCESS && !stopping)
+      if (res == VK_SUCCESS && !stopping) {
          sc->last_presented_surf = slot->surf;
+         if (item.present_id > sc->completed_present_id) {
+            sc->completed_present_id = item.present_id;
+            pthread_cond_broadcast(&sc->present_id_cond);
+         }
+      } else if (res != VK_SUCCESS) {
+         sc->present_lost = true;
+         pthread_cond_broadcast(&sc->present_id_cond);
+      }
       slot->in_flight = false;
       pthread_cond_broadcast(&sc->pool_cond);
       pthread_mutex_unlock(&sc->lock);
@@ -735,9 +747,11 @@ radv_CreateSwapchainKHR(VkDevice _device,
    pthread_cond_init(&sc->seq_cond, NULL);
    pthread_cond_init(&sc->pool_cond, NULL);
    pthread_cond_init(&sc->present_q_cond, NULL);
+   pthread_cond_init(&sc->present_id_cond, NULL);
    sc->present_box = present_box_create();
    if (!sc->present_box) {
       CFRelease((CFTypeRef)sc->parent_layer);
+      pthread_cond_destroy(&sc->present_id_cond);
       pthread_cond_destroy(&sc->present_q_cond);
       pthread_cond_destroy(&sc->pool_cond);
       pthread_cond_destroy(&sc->seq_cond);
@@ -1128,6 +1142,7 @@ fail:
       CFRelease((CFTypeRef)sc->content_layer);
    if (sc->parent_layer)
       CFRelease((CFTypeRef)sc->parent_layer);
+   pthread_cond_destroy(&sc->present_id_cond);
    pthread_cond_destroy(&sc->present_q_cond);
    pthread_cond_destroy(&sc->pool_cond);
    pthread_cond_destroy(&sc->seq_cond);
@@ -1152,6 +1167,7 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
    pthread_cond_broadcast(&sc->present_q_cond);
    pthread_cond_broadcast(&sc->seq_cond);
    pthread_cond_broadcast(&sc->pool_cond);
+   pthread_cond_broadcast(&sc->present_id_cond);
    pthread_mutex_unlock(&sc->lock);
 
    if (sc->present_thread_started) {
@@ -1191,6 +1207,7 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
       CFRelease((CFTypeRef)sc->content_layer);
    if (sc->parent_layer)
       CFRelease((CFTypeRef)sc->parent_layer);
+   pthread_cond_destroy(&sc->present_id_cond);
    pthread_cond_destroy(&sc->present_q_cond);
    pthread_cond_destroy(&sc->pool_cond);
    pthread_cond_destroy(&sc->seq_cond);
@@ -1309,11 +1326,17 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; i++)
       wait_stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
+   const VkPresentIdKHR *present_ids =
+      vk_find_struct_const(pPresentInfo->pNext, PRESENT_ID_KHR);
+
    VkResult overall = VK_SUCCESS;
 
    for (uint32_t s = 0; s < pPresentInfo->swapchainCount; s++) {
       VK_FROM_HANDLE(radv_macos_swapchain, sc, pPresentInfo->pSwapchains[s]);
       uint32_t img_idx = pPresentInfo->pImageIndices[s];
+      uint64_t present_id = 0;
+      if (present_ids && present_ids->pPresentIds && s < present_ids->swapchainCount)
+         present_id = present_ids->pPresentIds[s];
       if (img_idx >= sc->image_count) {
          if (pPresentInfo->pResults)
             pPresentInfo->pResults[s] = VK_ERROR_OUT_OF_DATE_KHR;
@@ -1419,6 +1442,7 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       it->img_idx = img_idx;
       it->pool_idx = (uint32_t)chosen_pool;
       it->seq = seq;
+      it->present_id = present_id;
       it->submit_ns = t_sub1;
       sc->present_q_tail = (sc->present_q_tail + 1u) % RADV_MACOS_WSI_PRESENT_Q_CAP;
       sc->present_q_count++;
@@ -1434,4 +1458,75 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
    if (wait_stages != stack_stages)
       free(wait_stages);
    return overall;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_WaitForPresentKHR(VkDevice _device, VkSwapchainKHR _swapchain,
+                       uint64_t presentId, uint64_t timeout)
+{
+   (void)_device;
+   VK_FROM_HANDLE(radv_macos_swapchain, sc, _swapchain);
+   if (!sc)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   if (presentId == 0)
+      return VK_SUCCESS;
+
+   pthread_mutex_lock(&sc->lock);
+   if (sc->completed_present_id >= presentId) {
+      pthread_mutex_unlock(&sc->lock);
+      return VK_SUCCESS;
+   }
+   if (sc->present_thread_stop) {
+      pthread_mutex_unlock(&sc->lock);
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+   if (sc->present_lost) {
+      pthread_mutex_unlock(&sc->lock);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   if (timeout == 0) {
+      pthread_mutex_unlock(&sc->lock);
+      return VK_TIMEOUT;
+   }
+
+   bool infinite = (timeout == UINT64_MAX);
+   uint64_t start_ns = infinite ? 0 : wsi_monotonic_ns();
+   uint64_t deadline_ns = (!infinite && timeout <= UINT64_MAX - start_ns)
+                             ? (start_ns + timeout)
+                             : UINT64_MAX;
+
+   while (sc->completed_present_id < presentId &&
+          !sc->present_thread_stop && !sc->present_lost) {
+      uint64_t rem_ns;
+      if (infinite) {
+         rem_ns = RADV_MACOS_WSI_FENCE_TIMEOUT_NS;
+      } else {
+         uint64_t now_ns = wsi_monotonic_ns();
+         if (now_ns >= deadline_ns)
+            break;
+         rem_ns = MIN2(deadline_ns - now_ns, RADV_MACOS_WSI_FENCE_TIMEOUT_NS);
+      }
+
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      uint64_t total_ns = (uint64_t)ts.tv_nsec + rem_ns;
+      ts.tv_sec += (time_t)(total_ns / 1000000000ULL);
+      ts.tv_nsec = (long)(total_ns % 1000000000ULL);
+
+      pthread_cond_timedwait(&sc->present_id_cond, &sc->lock, &ts);
+   }
+
+   VkResult res;
+   if (sc->completed_present_id >= presentId)
+      res = VK_SUCCESS;
+   else if (sc->present_thread_stop)
+      res = VK_ERROR_OUT_OF_DATE_KHR;
+   else if (sc->present_lost)
+      res = VK_ERROR_DEVICE_LOST;
+   else
+      res = VK_TIMEOUT;
+
+   pthread_mutex_unlock(&sc->lock);
+   return res;
 }

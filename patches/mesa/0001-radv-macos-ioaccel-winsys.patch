@@ -470,7 +470,7 @@ index f5a9aad..ae877d9 100644
  
     if (RADV_DEBUG(instance, STARTUP))
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 2128ce1..16ec4e1 100644
+index 2128ce1..18c2f9e 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -34,8 +34,11 @@
@@ -508,7 +508,17 @@ index 2128ce1..16ec4e1 100644
     const struct radv_instance *instance = radv_physical_device_instance(pdev);
  
     if (RADV_DEBUG(instance, NO_MESH_SHADER))
-@@ -806,6 +815,9 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+@@ -768,6 +777,9 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .KHR_present_id2 = true,
+       .KHR_present_wait = pdev->info.has_timeline_syncobj,
+       .KHR_present_wait2 = true,
++#elif defined(__APPLE__)
++      .KHR_present_id = true,
++      .KHR_present_wait = true,
+ #endif
+       .KHR_push_descriptor = true,
+       .KHR_ray_query = radv_enable_rt(pdev),
+@@ -806,6 +818,9 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
        .KHR_swapchain = true,
        .KHR_swapchain_maintenance1 = true,
        .KHR_swapchain_mutable_format = true,
@@ -518,7 +528,7 @@ index 2128ce1..16ec4e1 100644
  #endif
        .KHR_synchronization2 = true,
        .KHR_timeline_semaphore = pdev->info.has_timeline_syncobj,
-@@ -910,7 +922,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+@@ -910,7 +925,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
        .EXT_nested_command_buffer = true,
        .EXT_non_seamless_cube_map = true,
        .EXT_pci_bus_info = true,
@@ -527,7 +537,20 @@ index 2128ce1..16ec4e1 100644
        .EXT_physical_device_drm = true,
  #endif
        .EXT_pipeline_creation_cache_control = true,
-@@ -2164,7 +2176,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+@@ -1330,6 +1345,12 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+ 
+       /* VK_KHR_present_wait */
+       .presentWait = pdev->vk.supported_extensions.KHR_present_wait,
++#elif defined(__APPLE__)
++      /* VK_KHR_present_id */
++      .presentId = true,
++
++      /* VK_KHR_present_wait */
++      .presentWait = true,
+ #endif
+ 
+       /* VK_EXT_primitive_topology_list_restart */
+@@ -2164,7 +2185,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
            */
           pdev->info.family != CHIP_NAVI21 && pdev->info.family != CHIP_NAVI22 && pdev->info.family != CHIP_VANGOGH,
  
@@ -536,7 +559,7 @@ index 2128ce1..16ec4e1 100644
        /* VK_EXT_pci_bus_info */
        .pciDomain = pdev->bus_info.domain,
        .pciBus = pdev->bus_info.bus,
-@@ -2504,7 +2516,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+@@ -2504,7 +2525,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
     p->identicalMemoryTypeRequirements = false;
  
     /* VK_EXT_physical_device_drm */
@@ -545,7 +568,7 @@ index 2128ce1..16ec4e1 100644
     if (pdev->available_nodes & (1 << DRM_NODE_PRIMARY)) {
        p->drmHasPrimary = true;
        p->drmPrimaryMajor = (int64_t)major(pdev->primary_devid);
-@@ -2566,7 +2578,7 @@ radv_physical_device_destroy(struct vk_physical_device *vk_device)
+@@ -2566,7 +2587,7 @@ radv_physical_device_destroy(struct vk_physical_device *vk_device)
     if (pdev->wsi_syncobj_fd != -1)
        close(pdev->wsi_syncobj_fd);
     simple_mtx_destroy(&pdev->drm_device_mtx);
@@ -554,7 +577,7 @@ index 2128ce1..16ec4e1 100644
     if (pdev->drm_device)
        ac_drm_device_deinitialize(pdev->drm_device);
  #endif
-@@ -2634,6 +2646,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2634,6 +2655,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  #else
     VkResult result;
     int fd = -1;
@@ -565,7 +588,7 @@ index 2128ce1..16ec4e1 100644
     const char *path = drm_device->nodes[DRM_NODE_RENDER];
     enum radv_drm_device_type drm_device_type;
     drmVersionPtr version;
-@@ -2677,6 +2693,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2677,6 +2702,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  
     if (RADV_DEBUG(instance, STARTUP))
        fprintf(stderr, "radv: info: Found device '%s'.\n", path);
@@ -573,7 +596,7 @@ index 2128ce1..16ec4e1 100644
  
     struct radv_physical_device *pdev =
        vk_zalloc2(&instance->vk.alloc, NULL, sizeof(*pdev), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-@@ -2706,8 +2723,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2706,8 +2732,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  
     struct radeon_winsys_info winsys_info;
  
@@ -587,7 +610,7 @@ index 2128ce1..16ec4e1 100644
     if (result != VK_SUCCESS) {
        result = vk_errorf(instance, result, "failed to query GPU info");
        goto fail;
-@@ -2738,6 +2760,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2738,6 +2769,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     pdev->sync_types[num_sync_types++] = NULL;
     pdev->vk.supported_sync_types = pdev->sync_types;
  
@@ -595,7 +618,7 @@ index 2128ce1..16ec4e1 100644
     if (instance->vk.enabled_extensions.KHR_display) {
        pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
        if (pdev->wsi_master_fd >= 0) {
-@@ -2756,6 +2779,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2756,6 +2788,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        if (fd != -1)
           pdev->wsi_syncobj_fd = os_dupfd_cloexec(fd);
     }
@@ -603,7 +626,7 @@ index 2128ce1..16ec4e1 100644
  
     /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
     if (!radv_is_gpu_supported(&pdev->info)) {
-@@ -2898,6 +2922,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2898,6 +2931,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     radv_physical_device_get_supported_extensions(pdev, &pdev->vk.supported_extensions);
     radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
  
@@ -611,7 +634,7 @@ index 2128ce1..16ec4e1 100644
     struct stat primary_stat = {0}, render_stat = {0};
  
     pdev->available_nodes = drm_device->available_nodes;
-@@ -2918,6 +2943,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2918,6 +2952,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        goto fail;
     }
     pdev->render_devid = render_stat.st_rdev;
@@ -619,7 +642,7 @@ index 2128ce1..16ec4e1 100644
  
     if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
        result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
-@@ -2991,7 +3017,7 @@ fail_fd:
+@@ -2991,7 +3026,7 @@ fail_fd:
  VkResult
  create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
  {
@@ -628,7 +651,7 @@ index 2128ce1..16ec4e1 100644
     bool supported_device = false;
  
     if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
-@@ -3014,6 +3040,22 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+@@ -3014,6 +3049,22 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
  #endif
  }
  
@@ -651,7 +674,7 @@ index 2128ce1..16ec4e1 100644
  static VkQueueFlags
  radv_queue_family_protected_flag(const struct radv_physical_device *pdev, enum radv_queue_family qf)
  {
-@@ -3237,7 +3279,7 @@ radv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, ui
+@@ -3237,7 +3288,7 @@ radv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, ui
     }
  }
  
