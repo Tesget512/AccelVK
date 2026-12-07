@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 DEVELOPER_DIR ?= /Library/Developer/CommandLineTools
 SDKROOT := $(shell DEVELOPER_DIR=$(DEVELOPER_DIR) xcrun --show-sdk-path)
 CC := $(DEVELOPER_DIR)/usr/bin/clang

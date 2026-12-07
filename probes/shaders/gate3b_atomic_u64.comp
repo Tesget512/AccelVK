@@ -1,4 +1,5 @@
 #version 460
+// SPDX-License-Identifier: GPL-3.0-only
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
 

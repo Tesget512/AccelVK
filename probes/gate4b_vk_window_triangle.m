@@ -10,7 +10,7 @@
  *   - 2-second per-frame fence watchdog
  *   - Single-Strike recoveryCount check before and after
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #import <Cocoa/Cocoa.h>

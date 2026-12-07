@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * AccelVK Clean-Room IOAccelerator User-Space Helper Header
  * Zero Metal.framework dependency; dynamically loads IOAccelerator.framework.

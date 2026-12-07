@@ -10,7 +10,7 @@
  *   --mode atomic64 : Standard SPIR-V 1.3 64-bit OpAtomicUMax (live ACO -> global_atomic_umax_x2)
  *   --mode all      : Run info -> compute -> atomic64 with Single-Strike recoveryCount guard
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include <CoreFoundation/CoreFoundation.h>

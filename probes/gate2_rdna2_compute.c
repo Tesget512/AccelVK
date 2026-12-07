@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * AccelVK Gate 2 Native RDNA2 (gfx1031) Compute Shader Probe
  * Executes clean-room LLVM-assembled gfx1031 machine code directly on IOAccel

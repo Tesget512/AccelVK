@@ -378,7 +378,7 @@ index 12690a2..99046b7 100644
    link_depends : vulkan_icd_link_depends,
    gnu_symbol_visibility : 'hidden',
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
-index 4105774..c773fc5 100644
+index 4105774..c184132 100644
 --- a/src/amd/vulkan/radv_device.c
 +++ b/src/amd/vulkan/radv_device.c
 @@ -38,7 +38,9 @@
@@ -416,7 +416,7 @@ index 4105774..c773fc5 100644
     return VK_ERROR_INCOMPATIBLE_DRIVER;
 +#elif defined(__APPLE__)
 +   const struct radv_physical_device *pdev = radv_device_physical(device);
-+   return radv_ioaccel_winsys_create(&pdev->info, &device->ws);
++   return radv_ioaccel_winsys_create_idx(pdev->ioaccel_gpu_index, &pdev->info, &device->ws);
  #else
     const struct radv_physical_device *pdev = radv_device_physical(device);
     drmDevicePtr drm_device;
@@ -470,7 +470,7 @@ index f5a9aad..ae877d9 100644
  
     if (RADV_DEBUG(instance, STARTUP))
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 2128ce1..18c2f9e 100644
+index 2128ce1..8daa604 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -34,8 +34,11 @@
@@ -582,7 +582,7 @@ index 2128ce1..18c2f9e 100644
     VkResult result;
     int fd = -1;
 +#ifdef __APPLE__
-+   (void)drm_device;
++   uint32_t ioaccel_gpu_index = drm_device ? (uint32_t)((uintptr_t)drm_device - 1u) : 0u;
 +   enum radv_drm_device_type drm_device_type = RADV_DRM_DEVICE_AMDGPU;
 +#else
     const char *path = drm_device->nodes[DRM_NODE_RENDER];
@@ -596,13 +596,14 @@ index 2128ce1..18c2f9e 100644
  
     struct radv_physical_device *pdev =
        vk_zalloc2(&instance->vk.alloc, NULL, sizeof(*pdev), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-@@ -2706,8 +2732,13 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2706,8 +2732,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  
     struct radeon_winsys_info winsys_info;
  
 +#ifdef __APPLE__
 +   (void)is_virtio;
-+   result = radv_ioaccel_winsys_query_info(!RADV_DEBUG(instance, NO_CACHE_COMPAT), &winsys_info);
++   pdev->ioaccel_gpu_index = ioaccel_gpu_index;
++   result = radv_ioaccel_winsys_query_info_idx(ioaccel_gpu_index, !RADV_DEBUG(instance, NO_CACHE_COMPAT), &winsys_info);
 +#else
     result =
        radv_amdgpu_winsys_query_info(fd, is_virtio, !RADV_DEBUG(instance, NO_CACHE_COMPAT), &winsys_info);
@@ -610,7 +611,7 @@ index 2128ce1..18c2f9e 100644
     if (result != VK_SUCCESS) {
        result = vk_errorf(instance, result, "failed to query GPU info");
        goto fail;
-@@ -2738,6 +2769,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2738,6 +2770,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     pdev->sync_types[num_sync_types++] = NULL;
     pdev->vk.supported_sync_types = pdev->sync_types;
  
@@ -618,7 +619,7 @@ index 2128ce1..18c2f9e 100644
     if (instance->vk.enabled_extensions.KHR_display) {
        pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
        if (pdev->wsi_master_fd >= 0) {
-@@ -2756,6 +2788,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2756,6 +2789,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        if (fd != -1)
           pdev->wsi_syncobj_fd = os_dupfd_cloexec(fd);
     }
@@ -626,7 +627,7 @@ index 2128ce1..18c2f9e 100644
  
     /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
     if (!radv_is_gpu_supported(&pdev->info)) {
-@@ -2898,6 +2931,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2898,6 +2932,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     radv_physical_device_get_supported_extensions(pdev, &pdev->vk.supported_extensions);
     radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
  
@@ -634,7 +635,7 @@ index 2128ce1..18c2f9e 100644
     struct stat primary_stat = {0}, render_stat = {0};
  
     pdev->available_nodes = drm_device->available_nodes;
-@@ -2918,6 +2952,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2918,6 +2953,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        goto fail;
     }
     pdev->render_devid = render_stat.st_rdev;
@@ -642,7 +643,7 @@ index 2128ce1..18c2f9e 100644
  
     if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
        result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
-@@ -2991,7 +3026,7 @@ fail_fd:
+@@ -2991,7 +3027,7 @@ fail_fd:
  VkResult
  create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
  {
@@ -651,7 +652,7 @@ index 2128ce1..18c2f9e 100644
     bool supported_device = false;
  
     if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
-@@ -3014,6 +3049,22 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+@@ -3014,6 +3050,26 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
  #endif
  }
  
@@ -659,14 +660,18 @@ index 2128ce1..18c2f9e 100644
 +VkResult
 +radv_ioaccel_enumerate_physical_devices(struct vk_instance *vk_instance)
 +{
-+   struct radv_physical_device *pdev = NULL;
-+   VkResult result = radv_physical_device_try_create((struct radv_instance *)vk_instance, NULL, &pdev);
-+   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
-+      return VK_SUCCESS;
-+   if (result != VK_SUCCESS)
-+      return result;
++   uint32_t count = radv_ioaccel_winsys_count_devices();
++   for (uint32_t i = 0; i < count; i++) {
++      struct radv_physical_device *pdev = NULL;
++      VkResult result = radv_physical_device_try_create((struct radv_instance *)vk_instance,
++                                                        (drmDevicePtr)(uintptr_t)(i + 1u), &pdev);
++      if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++         continue;
++      if (result != VK_SUCCESS)
++         return result;
 +
-+   list_addtail(&pdev->vk.link, &vk_instance->physical_devices.list);
++      list_addtail(&pdev->vk.link, &vk_instance->physical_devices.list);
++   }
 +   return VK_SUCCESS;
 +}
 +#endif
@@ -674,7 +679,7 @@ index 2128ce1..18c2f9e 100644
  static VkQueueFlags
  radv_queue_family_protected_flag(const struct radv_physical_device *pdev, enum radv_queue_family qf)
  {
-@@ -3237,7 +3288,7 @@ radv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, ui
+@@ -3237,7 +3293,7 @@ radv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice, ui
     }
  }
  
@@ -684,7 +689,7 @@ index 2128ce1..18c2f9e 100644
     uint64_t allocated_vram;
     uint64_t vram_usage;
 diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
-index fbf31ce..9d6d83a 100644
+index fbf31ce..34274d6 100644
 --- a/src/amd/vulkan/radv_physical_device.h
 +++ b/src/amd/vulkan/radv_physical_device.h
 @@ -29,7 +29,7 @@
@@ -696,7 +701,7 @@ index fbf31ce..9d6d83a 100644
  #include <xf86drm.h>
  #endif
  
-@@ -159,7 +159,7 @@ struct radv_physical_device {
+@@ -159,12 +159,14 @@ struct radv_physical_device {
     /* Bitmask of memory types that are device coherent. */
     uint32_t memory_types_device_coherent;
  
@@ -705,7 +710,14 @@ index fbf31ce..9d6d83a 100644
     int available_nodes;
     drmPciBusInfo bus_info;
  
-@@ -281,6 +281,9 @@ bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
+    dev_t primary_devid;
+    dev_t render_devid;
++#elif defined(__APPLE__)
++   uint32_t ioaccel_gpu_index;
+ #endif
+ 
+    enum radv_queue_family vk_queue_to_radv[RADV_MAX_QUEUE_FAMILIES];
+@@ -281,6 +283,9 @@ bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
  
  VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,
                                      struct vk_physical_device **out);

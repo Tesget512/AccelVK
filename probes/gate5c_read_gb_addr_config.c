@@ -9,7 +9,7 @@
  *   R_0098F8_GB_ADDR_CONFIG               = 0x0098F8 -> DW 0x263E
  *   R_02835C_PA_SC_TILE_STEERING_OVERRIDE = 0x02835C -> DW 0xA0D7
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include "ioaccel_common.h"

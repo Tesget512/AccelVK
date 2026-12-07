@@ -1,7 +1,7 @@
 /*
  * AccelVK Clean-Room IOAccelerator Winsys for Mesa RADV (macOS x86_64)
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #ifndef RADV_IOACCEL_WINSYS_H
@@ -29,6 +29,18 @@ struct radeon_winsys_info {
    uint32_t global_priority_mask;
 };
 
+enum radv_ioaccel_driver_family {
+   RADV_IOACCEL_DRV_UNKNOWN = 0,
+   RADV_IOACCEL_DRV_X6000 = 1, /* AMDRadeonX6000.kext: RDNA1 (Navi 1x) + RDNA2 (Navi 2x) */
+   RADV_IOACCEL_DRV_X5000 = 2, /* AMDRadeonX5000.kext: Vega (GFX9) — experimental stub */
+   RADV_IOACCEL_DRV_X4000 = 3, /* AMDRadeonX4000.kext: Polaris (GFX8) — experimental stub */
+};
+
+uint32_t radv_ioaccel_winsys_count_devices(void);
+VkResult radv_ioaccel_winsys_query_info_idx(uint32_t gpu_index, bool cache_compat,
+                                            struct radeon_winsys_info *info);
+VkResult radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *info,
+                                        struct radeon_winsys **out_ws);
 VkResult radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *info);
 VkResult radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys **out_ws);
 
@@ -231,10 +243,23 @@ typedef struct {
    uint32_t size;
 } radv_ioaccel_shmem_entry_t;
 
+struct radv_ioaccel_winsys;
+
+struct radv_ioaccel_backend_ops {
+   const char *name;
+   enum radv_ioaccel_driver_family drv_family;
+   bool supported;
+   VkResult (*query_hw_info)(const radv_ioaccel_api_t *api, io_service_t svc, CFTypeRef dev,
+                             bool cache_compat, struct radeon_winsys_info *out_info);
+   void (*init_restore_ib)(struct radv_ioaccel_winsys *ws);
+};
+
 struct radv_ioaccel_winsys {
    struct radeon_winsys base;
    struct radeon_info info;
    radv_ioaccel_api_t api;
+   const struct radv_ioaccel_backend_ops *backend;
+   uint32_t gpu_index;
    io_service_t svc;
    CFTypeRef dev;
    CFTypeRef shared;

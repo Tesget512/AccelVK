@@ -1,7 +1,7 @@
 /*
  * AccelVK Clean-Room IOAccelerator Command Stream & Submission (macOS x86_64)
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include "radv_ioaccel_winsys.h"
@@ -1185,81 +1185,89 @@ emit_restore_ucfg1(uint32_t *buf, uint32_t *cdw, uint32_t reg, uint32_t val)
    buf[(*cdw)++] = val;
 }
 
-void
-radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws)
+static void
+emit_restore_common_gfx10(uint32_t *buf, uint32_t *cdw, bool is_gfx10_3)
 {
-   struct radeon_winsys_bo *rbo = NULL;
-   VkResult res = ws->base.buffer_create(&ws->base, 4096u, 256u, RADEON_DOMAIN_GTT,
-                                         RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
-                                         RADV_BO_PRIORITY_CS, 0, &rbo);
-   if (res != VK_SUCCESS || !rbo)
-      return;
-
-   struct radv_ioaccel_bo *bo = radv_ioaccel_bo(rbo);
-   uint32_t *buf = (uint32_t *)bo->cpu_ptr;
-   if (!buf) {
-      ws->base.buffer_destroy(&ws->base, rbo);
-      return;
-   }
-
-   uint32_t cdw = 0;
-
-   /* NOTE (P1-C): On GFX10.3, SET_CONTEXT_REG automatically rolls hardware context banks,
-    * SET_SH_REG is SPI-latched per draw/dispatch launch, and GE_PC_ALLOC / GE_USER_VGPR_EN /
-    * VGT_INSTANCE_BASE_ID are GE-latched per draw (matching Mesa radv_cmd_buffer.c inline
-    * emissions). Omitting PS_PARTIAL_FLUSH + CS_PARTIAL_FLUSH here eliminates 32-35 forced
-    * full-GPU wave drains per frame while still restoring every persistent Metal register
-    * before kernel EOP / WindowServer switch.
-    */
-
-   /* Restore persistent GFX10.3 context registers that RADV modifies (in gfx_init or draws)
+   /* Restore persistent GFX10/GFX10.3 context registers that RADV modifies (in gfx_init or draws)
     * but AMDRadeonX6000MTLDriver RenderEncoder/Pipeline/Blt paths do not re-emit per pass.
     * NOTE: TA_BC_BASE_ADDR/_HI are intentionally NOT touched (skipped in ac_cmdbuf.c on __APPLE__)
     * so Metal's one-time border-color table pointer is preserved intact.
     */
-   emit_restore_ctx1(buf, &cdw, R_028000_DB_RENDER_CONTROL, 0x00000000u);
-   emit_restore_ctx2(buf, &cdw, R_028020_DB_DEPTH_BOUNDS_MIN, 0x00000000u, 0x3F800000u); /* 0.0f, 1.0f */
-   emit_restore_ctx1(buf, &cdw, R_028038_DB_DFSM_CONTROL, 0x00000002u); /* PUNCHOUT_MODE(FORCE_OFF) */
-   emit_restore_ctx1(buf, &cdw, R_028064_DB_VRS_OVERRIDE_CNTL, 0x00000000u);
-   emit_restore_ctx1(buf, &cdw, R_028234_PA_SU_HARDWARE_SCREEN_OFFSET, 0x00000000u);
-   emit_restore_ctx1(buf, &cdw, R_028424_CB_DCC_CONTROL, 0x00000000u);
-   emit_restore_ctx1(buf, &cdw, R_0286D4_SPI_INTERP_CONTROL_0, 0x00000000u);
-   emit_restore_ctx1(buf, &cdw, R_028828_PA_SU_LINE_STIPPLE_SCALE, 0x00000000u);
-   emit_restore_ctx1(buf, &cdw, R_02882C_PA_SU_PRIM_FILTER_CNTL, 0x00000000u);
-   emit_restore_ctx1(buf, &cdw, R_028A0C_PA_SC_LINE_STIPPLE, 0x00000000u);
-   emit_restore_ctx2(buf, &cdw, R_028A40_VGT_GS_MODE, 0x00000000u, 0x00000000u); /* + VGT_GS_ONCHIP_CNTL */
-   emit_restore_ctx1(buf, &cdw, R_028A94_VGT_MULTI_PRIM_IB_RESET_EN, 0x00000000u);
-   emit_restore_ctx2(buf, &cdw, R_028AA0_VGT_INSTANCE_STEP_RATE_0, 0x00000001u, 0x00000001u);
-   emit_restore_ctx1(buf, &cdw, R_028B54_VGT_SHADER_STAGES_EN, 0x00000000u);
-   emit_restore_ctx2(buf, &cdw, R_028B94_VGT_STRMOUT_CONFIG, 0x00000000u, 0x00000000u);
-   emit_restore_ctx2(buf, &cdw, R_028BD4_PA_SC_CENTROID_PRIORITY_0, 0x00000000u, 0x00000000u);
-   emit_restore_ctx1(buf, &cdw, R_028BDC_PA_SC_LINE_CNTL, 0x00000000u);
-   emit_restore_ctx1(buf, &cdw, R_028C40_PA_SC_SHADER_CONTROL, 0x00000000u);
-   emit_restore_ctx2(buf, &cdw, R_028C58_VGT_VERTEX_REUSE_BLOCK_CNTL, 0x0000000Eu, 0x00000010u);
+   emit_restore_ctx1(buf, cdw, R_028000_DB_RENDER_CONTROL, 0x00000000u);
+   emit_restore_ctx2(buf, cdw, R_028020_DB_DEPTH_BOUNDS_MIN, 0x00000000u, 0x3F800000u); /* 0.0f, 1.0f */
+   emit_restore_ctx1(buf, cdw, R_028038_DB_DFSM_CONTROL, 0x00000002u); /* PUNCHOUT_MODE(FORCE_OFF) */
+   if (is_gfx10_3)
+      emit_restore_ctx1(buf, cdw, R_028064_DB_VRS_OVERRIDE_CNTL, 0x00000000u);
+   emit_restore_ctx1(buf, cdw, R_028234_PA_SU_HARDWARE_SCREEN_OFFSET, 0x00000000u);
+   emit_restore_ctx1(buf, cdw, R_028424_CB_DCC_CONTROL, 0x00000000u);
+   emit_restore_ctx1(buf, cdw, R_0286D4_SPI_INTERP_CONTROL_0, 0x00000000u);
+   emit_restore_ctx1(buf, cdw, R_028828_PA_SU_LINE_STIPPLE_SCALE, 0x00000000u);
+   if (is_gfx10_3)
+      emit_restore_ctx1(buf, cdw, R_02882C_PA_SU_PRIM_FILTER_CNTL, 0x00000000u);
+   emit_restore_ctx1(buf, cdw, R_028A0C_PA_SC_LINE_STIPPLE, 0x00000000u);
+   emit_restore_ctx2(buf, cdw, R_028A40_VGT_GS_MODE, 0x00000000u, 0x00000000u); /* + VGT_GS_ONCHIP_CNTL */
+   emit_restore_ctx1(buf, cdw, R_028A94_VGT_MULTI_PRIM_IB_RESET_EN, 0x00000000u);
+   emit_restore_ctx2(buf, cdw, R_028AA0_VGT_INSTANCE_STEP_RATE_0, 0x00000001u, 0x00000001u);
+   emit_restore_ctx1(buf, cdw, R_028B54_VGT_SHADER_STAGES_EN, 0x00000000u);
+   emit_restore_ctx2(buf, cdw, R_028B94_VGT_STRMOUT_CONFIG, 0x00000000u, 0x00000000u);
+   emit_restore_ctx2(buf, cdw, R_028BD4_PA_SC_CENTROID_PRIORITY_0, 0x00000000u, 0x00000000u);
+   emit_restore_ctx1(buf, cdw, R_028BDC_PA_SC_LINE_CNTL, 0x00000000u);
+   emit_restore_ctx1(buf, cdw, R_028C40_PA_SC_SHADER_CONTROL, 0x00000000u);
+   emit_restore_ctx2(buf, cdw, R_028C58_VGT_VERTEX_REUSE_BLOCK_CNTL, 0x0000000Eu, 0x00000010u);
 
    /* Restore SH registers modified by RADV dynamic pipeline/compute binds */
-   emit_restore_sh1(buf, &cdw, R_00B004_SPI_SHADER_PGM_RSRC4_PS, 0x0000FFFFu);
-   emit_restore_sh1(buf, &cdw, R_00B118_SPI_SHADER_PGM_RSRC3_VS, 0x003FFFFFu);
-   emit_restore_sh1(buf, &cdw, R_00B204_SPI_SHADER_PGM_RSRC4_GS, 0x0000FFFFu);
-   emit_restore_sh1(buf, &cdw, R_00B21C_SPI_SHADER_PGM_RSRC3_GS, 0x003FFFFFu);
-   buf[cdw++] = PKT3(PKT3_SET_SH_REG, 3, 0);
-   buf[cdw++] = (R_00B810_COMPUTE_START_X - SI_SH_REG_OFFSET) >> 2;
-   buf[cdw++] = 0x00000000u;
-   buf[cdw++] = 0x00000000u;
-   buf[cdw++] = 0x00000000u;
-   emit_restore_sh1(buf, &cdw, R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE, 0x00000000u);
+   emit_restore_sh1(buf, cdw, R_00B004_SPI_SHADER_PGM_RSRC4_PS, 0x0000FFFFu);
+   emit_restore_sh1(buf, cdw, R_00B118_SPI_SHADER_PGM_RSRC3_VS, 0x003FFFFFu);
+   emit_restore_sh1(buf, cdw, R_00B204_SPI_SHADER_PGM_RSRC4_GS, 0x0000FFFFu);
+   emit_restore_sh1(buf, cdw, R_00B21C_SPI_SHADER_PGM_RSRC3_GS, 0x003FFFFFu);
+   buf[(*cdw)++] = PKT3(PKT3_SET_SH_REG, 3, 0);
+   buf[(*cdw)++] = (R_00B810_COMPUTE_START_X - SI_SH_REG_OFFSET) >> 2;
+   buf[(*cdw)++] = 0x00000000u;
+   buf[(*cdw)++] = 0x00000000u;
+   buf[(*cdw)++] = 0x00000000u;
+   emit_restore_sh1(buf, cdw, R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE, 0x00000000u);
 
    /* Restore UCONFIG registers modified by RADV draws / NGG */
-   emit_restore_ucfg1(buf, &cdw, R_030968_VGT_INSTANCE_BASE_ID, 0x00000000u);
-   emit_restore_ucfg1(buf, &cdw, R_030980_GE_PC_ALLOC, 0x00000000u);
-   emit_restore_ucfg1(buf, &cdw, R_030988_GE_USER_VGPR_EN, 0x00000000u);
+   emit_restore_ucfg1(buf, cdw, R_030968_VGT_INSTANCE_BASE_ID, 0x00000000u);
+   if (is_gfx10_3) {
+      emit_restore_ucfg1(buf, cdw, R_030980_GE_PC_ALLOC, 0x00000000u);
+      emit_restore_ucfg1(buf, cdw, R_030988_GE_USER_VGPR_EN, 0x00000000u);
+   } else {
+      /* On GFX10.1 (RDNA1), 0x30980 is GE_USER_VGPR_EN and 0x30988 does not exist */
+      emit_restore_ucfg1(buf, cdw, R_030980_GE_USER_VGPR_EN, 0x00000000u);
+   }
+}
 
-   /* Pad to 64-byte (16-DW) boundary */
-   while (cdw & 0xfu)
-      buf[cdw++] = PKT3_NOP_PAD;
-
-   ws->gfx_restore_ib = bo;
-   ws->gfx_restore_ib_cdw = cdw;
+void
+radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws)
+{
+   /* Dispatch Metal shared-ring state-restore postamble IB by GPU architecture generation */
+   if (ws->info.gfx_level == GFX10_3 || ws->info.gfx_level == GFX10) {
+      struct radeon_winsys_bo *rbo = NULL;
+      VkResult res = ws->base.buffer_create(&ws->base, 4096u, 256u, RADEON_DOMAIN_GTT,
+                                            RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
+                                            RADV_BO_PRIORITY_CS, 0, &rbo);
+      if (res == VK_SUCCESS && rbo) {
+         struct radv_ioaccel_bo *bo = radv_ioaccel_bo(rbo);
+         uint32_t *buf = (uint32_t *)bo->cpu_ptr;
+         if (buf) {
+            uint32_t cdw = 0;
+            emit_restore_common_gfx10(buf, &cdw, ws->info.gfx_level == GFX10_3);
+            while (cdw & 0xfu)
+               buf[cdw++] = PKT3_NOP_PAD;
+            ws->gfx_restore_ib = bo;
+            ws->gfx_restore_ib_cdw = cdw;
+         } else {
+            ws->base.buffer_destroy(&ws->base, rbo);
+         }
+      }
+   } else {
+      /* GFX9 (Vega) / GFX8 (Polaris) restore postamble intentionally left unpopulated
+       * until on-device X5000/X4000 verification establishes exact Metal register sets.
+       */
+      ws->gfx_restore_ib = NULL;
+      ws->gfx_restore_ib_cdw = 0;
+   }
 
    /* Pre-allocate permanent reusable 64-byte (16-DW) NOP IBs for pure-sync (num_ibs == 0)
     * async MTLEvent submissions (GFX/Compute use PKT3_NOP; SDMA uses 0x00000000).

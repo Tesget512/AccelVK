@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # AccelVK — Reproducible Headless Mesa RADV + ACO (winsys/ioaccel) Builder for macOS x86_64
 # Zero Metal.framework dependency, zero LLVM dependency.
 set -euo pipefail

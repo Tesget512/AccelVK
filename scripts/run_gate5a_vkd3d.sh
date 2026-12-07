@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # AccelVK Gate 5A — Serial Windows DX12 Conformance Runner
 # Stack: d3d12.exe -> Wine (isolated) -> vkd3d-proton 3.2 -> Khronos Vulkan Loader -> AccelVK (RADV + ACO)
 set -euo pipefail

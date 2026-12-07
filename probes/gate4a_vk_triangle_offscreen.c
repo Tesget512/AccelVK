@@ -11,7 +11,7 @@
  *   - vkCmdCopyImageToBuffer -> CPU readback -> pixel assertions + build/gate4a_triangle.ppm
  *   - Single-Strike recoveryCount guard (0 -> 0)
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include <CoreFoundation/CoreFoundation.h>

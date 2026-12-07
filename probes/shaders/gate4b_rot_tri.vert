@@ -1,4 +1,5 @@
 #version 460
+// SPDX-License-Identifier: GPL-3.0-only
 
 layout(push_constant) uniform PushConsts {
     float angle;

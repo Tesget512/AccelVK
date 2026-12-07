@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * AccelVK Gate 3A Winsys Primitives Probe
  * Verifies the 4 foundational kernel primitives needed for Mesa winsys/ioaccel:

@@ -1,7 +1,7 @@
 /*
  * AccelVK Clean-Room IOAccelerator Winsys Core (macOS x86_64)
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include "radv_ioaccel_winsys.h"
@@ -76,26 +76,220 @@ radv_ioaccel_api_unload(radv_ioaccel_api_t *api)
    memset(api, 0, sizeof(*api));
 }
 
+static enum radv_ioaccel_driver_family
+classify_ioaccel_service(io_service_t svc, char *out_class, size_t out_class_sz)
+{
+   io_name_t cls_name = {0};
+   IOObjectGetClass(svc, cls_name);
+   if (out_class && out_class_sz > 0) {
+      strncpy(out_class, cls_name, out_class_sz - 1);
+      out_class[out_class_sz - 1] = '\0';
+   }
+   if (strstr(cls_name, "AMDRadeonX6000"))
+      return RADV_IOACCEL_DRV_X6000;
+   if (strstr(cls_name, "AMDRadeonX5000"))
+      return RADV_IOACCEL_DRV_X5000;
+   if (strstr(cls_name, "AMDRadeonX4000"))
+      return RADV_IOACCEL_DRV_X4000;
+   return RADV_IOACCEL_DRV_UNKNOWN;
+}
+
+struct radv_ioaccel_pci_chip_desc {
+   uint16_t pci_min;
+   uint16_t pci_max;
+   uint32_t family;
+   uint32_t external_rev;
+   uint32_t gfx_major;
+   uint32_t gfx_minor;
+   uint32_t sdma_major;
+   uint32_t sdma_minor;
+   uint32_t vram_type;
+   uint32_t tcc_per_32bit_ch;
+   uint32_t default_channels;
+   const char *arch_name;
+};
+
+static const struct radv_ioaccel_pci_chip_desc kAmdPciChips[] = {
+   /* RDNA2 (GFX10.3 / SDMA 5.2, AMDRadeonX6000.kext) */
+   { 0x73a0u, 0x73bfu, FAMILY_NV, 0x28u, 10, 3, 5, 2, AMDGPU_VRAM_TYPE_GDDR6, 2, 8, "Navi 21 (RDNA2)" },
+   { 0x73d0u, 0x73dfu, FAMILY_NV, 0x32u, 10, 3, 5, 2, AMDGPU_VRAM_TYPE_GDDR6, 2, 6, "Navi 22 (RDNA2)" },
+   { 0x73e0u, 0x73ffu, FAMILY_NV, 0x3cu, 10, 3, 5, 2, AMDGPU_VRAM_TYPE_GDDR6, 2, 4, "Navi 23 (RDNA2)" },
+   { 0x7420u, 0x743fu, FAMILY_NV, 0x46u, 10, 3, 5, 2, AMDGPU_VRAM_TYPE_GDDR6, 2, 2, "Navi 24 (RDNA2)" },
+
+   /* RDNA1 (GFX10.1 / SDMA 5.0, AMDRadeonX6000.kext — experimental, pending hardware verification) */
+   { 0x7310u, 0x731fu, FAMILY_NV, 0x01u, 10, 1, 5, 0, AMDGPU_VRAM_TYPE_GDDR6, 2, 8, "Navi 10 (RDNA1)" },
+   { 0x7360u, 0x736fu, FAMILY_NV, 0x0au, 10, 1, 5, 0, AMDGPU_VRAM_TYPE_HBM,   2, 8, "Navi 12 (RDNA1)" },
+   { 0x7340u, 0x734fu, FAMILY_NV, 0x14u, 10, 1, 5, 0, AMDGPU_VRAM_TYPE_GDDR6, 2, 4, "Navi 14 (RDNA1)" },
+
+   /* Vega (GFX9.0 / SDMA 4.0, AMDRadeonX5000.kext — stub descriptor only) */
+   { 0x6860u, 0x687fu, FAMILY_AI, 0x01u,  9, 0, 4, 0, AMDGPU_VRAM_TYPE_HBM,   2, 8, "Vega 10 (GFX9)" },
+   { 0x66a0u, 0x66afu, FAMILY_AI, 0x28u,  9, 0, 4, 0, AMDGPU_VRAM_TYPE_HBM,   2, 8, "Vega 20 (GFX9)" },
+
+   /* Polaris (GFX8.0 / SDMA 3.0, AMDRadeonX4000.kext — stub descriptor only) */
+   { 0x67c0u, 0x67dfu, FAMILY_VI, 0x50u,  8, 0, 3, 0, AMDGPU_VRAM_TYPE_GDDR5, 1, 8, "Polaris 10 (GFX8)" },
+   { 0x67e0u, 0x67ffu, FAMILY_VI, 0x5au,  8, 0, 3, 0, AMDGPU_VRAM_TYPE_GDDR5, 1, 4, "Polaris 11 (GFX8)" },
+   { 0x6980u, 0x699fu, FAMILY_VI, 0x64u,  8, 0, 3, 0, AMDGPU_VRAM_TYPE_GDDR5, 1, 4, "Polaris 12 (GFX8)" },
+};
+
+static const struct radv_ioaccel_pci_chip_desc *
+lookup_pci_chip_desc(uint16_t pci_id)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(kAmdPciChips); i++) {
+      if (pci_id >= kAmdPciChips[i].pci_min && pci_id <= kAmdPciChips[i].pci_max)
+         return &kAmdPciChips[i];
+   }
+   return NULL;
+}
+
+static VkResult x6000_query_hw_info(const radv_ioaccel_api_t *api, io_service_t svc, CFTypeRef dev,
+                                    bool cache_compat, struct radeon_winsys_info *ws_info);
+
+static VkResult
+x5000_query_hw_info_stub(const radv_ioaccel_api_t *api, io_service_t svc, CFTypeRef dev,
+                         bool cache_compat, struct radeon_winsys_info *ws_info)
+{
+   (void)api;
+   (void)svc;
+   (void)dev;
+   (void)cache_compat;
+   (void)ws_info;
+   fprintf(stderr, "radv-ioaccel: detected AMDRadeonX5000 (Vega/GFX9) — backend is currently an "
+                   "experimental stub pending on-device ABI verification.\n");
+   return VK_ERROR_INCOMPATIBLE_DRIVER;
+}
+
+static VkResult
+x4000_query_hw_info_stub(const radv_ioaccel_api_t *api, io_service_t svc, CFTypeRef dev,
+                         bool cache_compat, struct radeon_winsys_info *ws_info)
+{
+   (void)api;
+   (void)svc;
+   (void)dev;
+   (void)cache_compat;
+   (void)ws_info;
+   fprintf(stderr, "radv-ioaccel: detected AMDRadeonX4000 (Polaris/GFX8) — backend is currently an "
+                   "experimental stub pending on-device ABI verification.\n");
+   return VK_ERROR_INCOMPATIBLE_DRIVER;
+}
+
+static void
+stub_init_restore_ib(struct radv_ioaccel_winsys *ws)
+{
+   (void)ws;
+}
+
+static const struct radv_ioaccel_backend_ops kBackendX6000 = {
+   .name = "AMDRadeonX6000",
+   .drv_family = RADV_IOACCEL_DRV_X6000,
+   .supported = true,
+   .query_hw_info = x6000_query_hw_info,
+   .init_restore_ib = radv_ioaccel_cs_init_restore_ib,
+};
+
+static const struct radv_ioaccel_backend_ops kBackendX5000Stub = {
+   .name = "AMDRadeonX5000 (Vega stub)",
+   .drv_family = RADV_IOACCEL_DRV_X5000,
+   .supported = false,
+   .query_hw_info = x5000_query_hw_info_stub,
+   .init_restore_ib = stub_init_restore_ib,
+};
+
+static const struct radv_ioaccel_backend_ops kBackendX4000Stub = {
+   .name = "AMDRadeonX4000 (Polaris stub)",
+   .drv_family = RADV_IOACCEL_DRV_X4000,
+   .supported = false,
+   .query_hw_info = x4000_query_hw_info_stub,
+   .init_restore_ib = stub_init_restore_ib,
+};
+
+static const struct radv_ioaccel_backend_ops *
+backend_for_driver_family(enum radv_ioaccel_driver_family fam)
+{
+   switch (fam) {
+   case RADV_IOACCEL_DRV_X6000:
+      return &kBackendX6000;
+   case RADV_IOACCEL_DRV_X5000:
+      return &kBackendX5000Stub;
+   case RADV_IOACCEL_DRV_X4000:
+      return &kBackendX4000Stub;
+   default:
+      return NULL;
+   }
+}
+
+static bool
+parse_gpu_index_env(uint32_t *out_idx)
+{
+   const char *env = getenv("ACCELVK_GPU_INDEX");
+   if (!env || env[0] == '\0')
+      return false;
+   char *end = NULL;
+   unsigned long val = strtoul(env, &end, 10);
+   if (end == env || *end != '\0')
+      return false;
+   *out_idx = (uint32_t)val;
+   return true;
+}
+
+/* Enumerate AMD IOAccelerator services; supports multi-GPU / eGPU and ACCELVK_GPU_INDEX. */
 static io_service_t
-find_amd_ioaccelerator_service(void)
+open_amd_ioaccelerator_service(uint32_t logical_index,
+                               const struct radv_ioaccel_backend_ops **out_backend)
 {
    io_iterator_t iter = 0;
    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iter) != kIOReturnSuccess)
       return 0;
 
+   uint32_t env_idx = 0;
+   bool forced_idx = parse_gpu_index_env(&env_idx);
+   uint32_t target_idx = forced_idx ? env_idx : logical_index;
+
    io_service_t found = 0;
+   const struct radv_ioaccel_backend_ops *found_backend = NULL;
+   uint32_t amd_idx = 0;
    io_service_t svc = 0;
+
    while ((svc = IOIteratorNext(iter)) != 0) {
-      io_name_t cls_name = {0};
-      IOObjectGetClass(svc, cls_name);
-      if (strstr(cls_name, "AMDRadeonX6000") || strstr(cls_name, "AMD")) {
-         found = svc;
-         break;
+      enum radv_ioaccel_driver_family fam = classify_ioaccel_service(svc, NULL, 0);
+      const struct radv_ioaccel_backend_ops *ops = backend_for_driver_family(fam);
+      if (ops && (ops->supported || forced_idx)) {
+         if (amd_idx == target_idx) {
+            found = svc;
+            found_backend = ops;
+            break;
+         }
+         amd_idx++;
       }
       IOObjectRelease(svc);
    }
    IOObjectRelease(iter);
+   if (out_backend)
+      *out_backend = found_backend;
    return found;
+}
+
+uint32_t
+radv_ioaccel_winsys_count_devices(void)
+{
+   io_iterator_t iter = 0;
+   if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iter) != kIOReturnSuccess)
+      return 0;
+
+   uint32_t total = 0;
+   io_service_t svc = 0;
+   while ((svc = IOIteratorNext(iter)) != 0) {
+      enum radv_ioaccel_driver_family fam = classify_ioaccel_service(svc, NULL, 0);
+      const struct radv_ioaccel_backend_ops *ops = backend_for_driver_family(fam);
+      if (ops && ops->supported)
+         total++;
+      IOObjectRelease(svc);
+   }
+   IOObjectRelease(iter);
+
+   uint32_t env_idx = 0;
+   if (parse_gpu_index_env(&env_idx))
+      return (env_idx < total) ? 1u : 0u;
+   return total;
 }
 
 static void
@@ -120,77 +314,73 @@ read_ioreg_model_name(io_service_t svc, char *dst, size_t dst_size)
    CFRelease(prop);
 }
 
+/* Dynamically probe kernel-assigned GPU VA aperture using a transient 4 KiB SysMem BO. */
 static uint32_t
-resolve_external_rev(uint16_t pci_id, uint32_t raw_rev)
+probe_address32_hi(const radv_ioaccel_api_t *api, CFTypeRef dev)
 {
-   /* Navi 22 (RX 6700 XT / 6750 XT / 6750 GRE 12GB): PCI 0x73d0..0x73df.
-    * On Hackintosh configurations using NootRX, AMDRadeonX6000_AMDNavi23GraphicsAccelerator
-    * may report external_rev 0x3c (Navi 23) for 0x73df silicon; map to NAVI22 (0x32).
-    */
-   if (pci_id >= 0x73d0u && pci_id <= 0x73dfu)
-      return 0x32u;
-   if (pci_id >= 0x73a0u && pci_id <= 0x73bfu)
-      return 0x28u; /* NAVI21 */
-   if (pci_id >= 0x73e0u && pci_id <= 0x73ffu)
-      return 0x3cu; /* NAVI23 */
-   if (pci_id >= 0x7420u && pci_id <= 0x743fu)
-      return 0x46u; /* NAVI24 */
-   if (raw_rev != 0)
-      return raw_rev;
-   return 0x32u;
+   uint32_t addr32_hi = 0x00000004u; /* safe X6000 fallback */
+   CFTypeRef sh = api->sh_create(dev);
+   if (!sh)
+      return addr32_hi;
+
+   radv_ioaccel_new_rsrc_args_t a;
+   memset(&a, 0, sizeof(a));
+   a.type = 0x00u;
+   a.cache_mode = 0x00u;
+   a.plane_width = 1;
+   a.plane_height = 1;
+   a.plane_bpe = 1;
+   a.faces = 1;
+   a.mipmaps = 1;
+   a.usage = 1;
+   a.flags = 0x40u;
+   a.sys_mem_size = 4096u;
+   a.sys_mem_size2 = 4096u;
+   a.amd_buf_flags = 0x1000u;
+
+   CFTypeRef res = api->res_create(sh, &a, sizeof(a));
+   if (res) {
+      uint64_t va = api->res_gpuva(res);
+      uint32_t hi = (uint32_t)(va >> 32);
+      if (va != 0 && hi != 0)
+         addr32_hi = hi;
+      CFRelease(res);
+   }
+   CFRelease(sh);
+   return addr32_hi;
 }
 
-VkResult
-radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_info)
+static VkResult
+x6000_query_hw_info(const radv_ioaccel_api_t *api, io_service_t svc, CFTypeRef dev,
+                    bool cache_compat, struct radeon_winsys_info *ws_info)
 {
-   memset(ws_info, 0, sizeof(*ws_info));
-
-   radv_ioaccel_api_t api;
-   if (!radv_ioaccel_api_load(&api))
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
-
-   io_service_t svc = find_amd_ioaccelerator_service();
-   if (!svc) {
-      radv_ioaccel_api_unload(&api);
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
-   }
-
-   CFTypeRef dev = api.dev_create(svc);
-   if (!dev) {
-      IOObjectRelease(svc);
-      radv_ioaccel_api_unload(&api);
-      return VK_ERROR_INCOMPATIBLE_DRIVER;
-   }
-
    uint8_t raw[RADV_IOACCEL_HW_INFO_SIZE];
    memset(raw, 0, sizeof(raw));
    size_t raw_sz = sizeof(raw);
-   io_connect_t conn = api.dev_connect(dev);
+   io_connect_t conn = api->dev_connect(dev);
    IOReturn kr = IOConnectCallStructMethod(conn, 0x100u, NULL, 0, raw, &raw_sz);
    if (kr != kIOReturnSuccess || raw_sz < 0x124u) {
       fprintf(stderr, "radv-ioaccel: getHardwareInfo (sel 0x100) failed: 0x%x (size=%zu)\n", kr, raw_sz);
-      CFRelease(dev);
-      IOObjectRelease(svc);
-      radv_ioaccel_api_unload(&api);
       return VK_ERROR_INCOMPATIBLE_DRIVER;
    }
 
    uint32_t cfg_u0 = 0, cfg_u1 = 0, cfg_u4 = 0;
    uint64_t cfg_vram = 0, cfg_u3 = 0;
-   api.dev_get_config64(dev, &cfg_u0, &cfg_u1, &cfg_vram, &cfg_u3, &cfg_u4);
+   api->dev_get_config64(dev, &cfg_u0, &cfg_u1, &cfg_vram, &cfg_u3, &cfg_u4);
+
+   uint32_t probed_addr32_hi = probe_address32_hi(api, dev);
 
    char marketing_name[256];
    read_ioreg_model_name(svc, marketing_name, sizeof(marketing_name));
 
-   CFRelease(dev);
-   IOObjectRelease(svc);
-   radv_ioaccel_api_unload(&api);
-
-   /* Parse empirically verified sel 0x100 fields (see docs/GATE3A_WINSYS_ABI.md) */
+   /* Parse empirically verified sel 0x100 fields (see docs/GATE3A_WINSYS_ABI.md).
+    * cu_masks spans +0x028..+0x068 (8 x uint64_t = 64 bytes), supporting up to
+    * 4 SE x 2 SA = 8 Shader Arrays (required for Navi 21 RX 6800/6900).
+    */
    uint16_t pci_id = 0, pci_rev = 0;
-   uint32_t raw_chip_rev = 0, max_se = 0, max_sa_per_se = 0, rb_mask = 0;
+   uint32_t raw_chip_rev = 0, max_se = 0, max_sa_per_se = 0, reported_num_cu = 0, rb_mask = 0;
    uint32_t mem_channels = 0, vram_bit_width = 0, gb_addr_cfg = 0;
-   uint64_t num_rb = 0, cu_per_sh = 0, cu_masks[4] = {0};
+   uint64_t num_rb = 0, cu_per_sh = 0, cu_masks[8] = {0};
    uint64_t ref_clk_10khz = 0, sys_clk_10khz = 0, mem_clk_10khz = 0;
 
    memcpy(&pci_id, raw + 0x000, sizeof(pci_id));
@@ -201,6 +391,7 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    memcpy(cu_masks, raw + 0x028, sizeof(cu_masks));
    memcpy(&max_se, raw + 0x088, sizeof(max_se));
    memcpy(&max_sa_per_se, raw + 0x090, sizeof(max_sa_per_se));
+   memcpy(&reported_num_cu, raw + 0x094, sizeof(reported_num_cu));
    memcpy(&rb_mask, raw + 0x098, sizeof(rb_mask));
    memcpy(&gb_addr_cfg, raw + 0x0a0, sizeof(gb_addr_cfg));
    memcpy(&ref_clk_10khz, raw + 0x0c0, sizeof(ref_clk_10khz));
@@ -209,6 +400,8 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    memcpy(&mem_channels, raw + 0x0e8, sizeof(mem_channels));
    memcpy(&vram_bit_width, raw + 0x0ec, sizeof(vram_bit_width));
 
+   const struct radv_ioaccel_pci_chip_desc *chip = lookup_pci_chip_desc(pci_id);
+
    if (max_se == 0 || max_se > 4)
       max_se = 2;
    if (max_sa_per_se == 0 || max_sa_per_se > 2)
@@ -216,11 +409,11 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    if (num_rb == 0)
       num_rb = 8;
    if (rb_mask == 0)
-      rb_mask = (uint32_t)((1ULL << num_rb) - 1ULL);
+      rb_mask = (uint32_t)((1ULL << MIN2(num_rb, 31ULL)) - 1ULL);
    if (cfg_vram == 0)
       cfg_vram = 8ULL * 1024ULL * 1024ULL * 1024ULL;
    if (mem_channels == 0)
-      mem_channels = 6;
+      mem_channels = chip ? chip->default_channels : 6u;
    if (vram_bit_width == 0)
       vram_bit_width = mem_channels * 32u;
 
@@ -234,8 +427,8 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    memset(&dev_info, 0, sizeof(dev_info));
    dev_info.device_id = pci_id;
    dev_info.pci_rev = pci_rev;
-   dev_info.family = FAMILY_NV;
-   dev_info.external_rev = resolve_external_rev(pci_id, raw_chip_rev);
+   dev_info.family = chip ? chip->family : FAMILY_NV;
+   dev_info.external_rev = chip ? chip->external_rev : (raw_chip_rev ? raw_chip_rev : 0x32u);
    dev_info.chip_rev = 0;
    dev_info.num_shader_engines = max_se;
    dev_info.num_shader_arrays_per_engine = max_sa_per_se;
@@ -246,16 +439,21 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    for (uint32_t se = 0; se < max_se; se++) {
       for (uint32_t sa = 0; sa < max_sa_per_se; sa++) {
          uint32_t flat = se * max_sa_per_se + sa;
-         if (flat < 4)
+         if (flat < ARRAY_SIZE(cu_masks))
             dev_info.cu_bitmap[se][sa] = (uint32_t)cu_masks[flat];
       }
    }
    dev_info.gpu_counter_freq = ref_clk_10khz ? (uint32_t)(ref_clk_10khz * 10u) : 100000u; /* kHz */
    dev_info.max_engine_clock = sys_clk_10khz ? (uint64_t)sys_clk_10khz * 10ULL : 2500000ULL; /* kHz */
    dev_info.max_memory_clock = mem_clk_10khz ? (uint64_t)mem_clk_10khz * 10ULL : 1000000ULL; /* kHz */
-   dev_info.vram_type = AMDGPU_VRAM_TYPE_GDDR6;
+   dev_info.vram_type = chip ? chip->vram_type : AMDGPU_VRAM_TYPE_GDDR6;
    dev_info.vram_bit_width = vram_bit_width;
-   dev_info.num_tcc_blocks = mem_channels * 2u; /* 2 TCC blocks per 32-bit GDDR6 channel on RDNA2 */
+
+   uint32_t tcc_per_ch = chip ? chip->tcc_per_32bit_ch : 2u;
+   if (dev_info.vram_type == AMDGPU_VRAM_TYPE_GDDR6 && vram_bit_width >= 64u)
+      dev_info.num_tcc_blocks = (vram_bit_width / 32u) * tcc_per_ch;
+   else
+      dev_info.num_tcc_blocks = mem_channels * tcc_per_ch;
    dev_info.tcc_disabled_mask = 0;
    dev_info.pte_fragment_size = 2u * 1024u * 1024u;
    dev_info.gart_page_size = 4096u;
@@ -270,24 +468,29 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    dev_info.pcie_num_lanes = 16;
    dev_info.ids_flags = AMDGPU_IDS_FLAGS_CONFORMANT_TRUNC_COORD;
 
-   /* Populate GFX, Compute, SDMA IP info */
+   uint32_t gfx_maj = chip ? chip->gfx_major : 10u;
+   uint32_t gfx_min = chip ? chip->gfx_minor : 3u;
+   uint32_t sdma_maj = chip ? chip->sdma_major : 5u;
+   uint32_t sdma_min = chip ? chip->sdma_minor : 2u;
+
+   /* Populate GFX, Compute, SDMA IP info per architecture generation */
    struct drm_amdgpu_info_hw_ip gfx_ip = {
-      .hw_ip_version_major = 10,
-      .hw_ip_version_minor = 3,
+      .hw_ip_version_major = gfx_maj,
+      .hw_ip_version_minor = gfx_min,
       .available_rings = 0x1,
       .ib_start_alignment = 256,
       .ib_size_alignment = 64,
    };
    struct drm_amdgpu_info_hw_ip compute_ip = {
-      .hw_ip_version_major = 10,
-      .hw_ip_version_minor = 3,
+      .hw_ip_version_major = gfx_maj,
+      .hw_ip_version_minor = gfx_min,
       .available_rings = 0x1,
       .ib_start_alignment = 256,
       .ib_size_alignment = 64,
    };
    struct drm_amdgpu_info_hw_ip sdma_ip = {
-      .hw_ip_version_major = 5,
-      .hw_ip_version_minor = 2,
+      .hw_ip_version_major = sdma_maj,
+      .hw_ip_version_minor = sdma_min,
       .available_rings = 0x1,
       .ib_start_alignment = 256,
       .ib_size_alignment = 64,
@@ -314,8 +517,8 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    info->sdma_fw_version = 100;
    info->sdma_fw_feature = 46;
 
-   /* AMDRadeonX6000.kext allocates default GPU VAs starting at 0x00000004_00001000 */
-   info->address32_hi = 0x00000004u;
+   /* Dynamically probed GPU VA high 32-bit aperture (0x00000004 on AMDRadeonX6000) */
+   info->address32_hi = probed_addr32_hi;
 
    if (!ac_identify_chip(info, &dev_info))
       return VK_ERROR_INCOMPATIBLE_DRIVER;
@@ -331,8 +534,8 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
 
    ac_fill_memory_info(info, &dev_info, &meminfo);
 
-   info->has_timeline_syncobj = true;  /* Mesa vk_sync_timeline emulates timeline on top of radv_ioaccel_sync_type */
-   info->has_vm_always_valid = true;   /* All live BOs are always included in IOAccelResourceGroup lists */
+   info->has_timeline_syncobj = true;  /* Native IOAccelMTLEvent 64-bit timeline support */
+   info->has_vm_always_valid = true;   /* All live parent BOs are listed in IOAccelResourceGroup */
    info->spi_cu_en = ~0u;              /* Enable all active CUs in ac_apply_cu_en() (VS/GS/NGG/PS/Compute) */
    info->spi_cu_en_has_effect = false;
 
@@ -341,19 +544,27 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
 
    struct amdgpu_gpu_info amdinfo;
    memset(&amdinfo, 0, sizeof(amdinfo));
-   /* Validate GFX10+ GB_ADDR_CONFIG queried from sel 0x100 +0x0a0
+   /* Validate GFX10/GFX10.3 GB_ADDR_CONFIG queried from sel 0x100 +0x0a0
     * (e.g. Navi 22 RX 6750 GRE reports 0x00000344: 16 pipes, 256B interleave,
-    * max_compressed_frags=2, 8 packers). Fall back to topology synthesis only if
-    * the kernel field is absent or outside valid GFX10 AddrLib invariants.
+    * max_compressed_frags=2, 8 packers). Fall back to per-generation synthesis only
+    * if the kernel field is absent or outside valid GFX10 AddrLib invariants.
     */
    if (gb_addr_cfg == 0 || ((gb_addr_cfg >> 3) & 0x7u) != 0 || (gb_addr_cfg & 0x7u) > 6 ||
        (gb_addr_cfg >> 11) != 0) {
       uint32_t num_sa = max_se * max_sa_per_se;
       uint32_t num_sa_log2 = util_logbase2(MAX2(num_sa, 1u));
-      uint32_t num_pkrs_log2 = num_sa_log2 + 1u;
       uint32_t num_pipes = util_next_power_of_two(MAX2(dev_info.num_tcc_blocks, (uint32_t)num_rb));
-      uint32_t num_pipes_log2 = MAX2(num_pkrs_log2, util_logbase2(MAX2(num_pipes, 1u)));
-      gb_addr_cfg = (num_pipes_log2 & 0x7u) | (0u << 3) | (1u << 6) | ((num_pkrs_log2 & 0x7u) << 8);
+      if (info->gfx_level >= GFX10_3) {
+         uint32_t num_pkrs_log2 = (chip && chip->external_rev == 0x46u)
+                                     ? num_sa_log2
+                                     : (num_sa_log2 + 1u);
+         uint32_t num_pipes_log2 = MAX2(num_pkrs_log2, util_logbase2(MAX2(num_pipes, 1u)));
+         gb_addr_cfg = (num_pipes_log2 & 0x7u) | (0u << 3) | (1u << 6) | ((num_pkrs_log2 & 0x7u) << 8);
+      } else {
+         /* GFX10.1 (RDNA1 Navi 10/12/14): NUM_PKRS field is unused (0) */
+         uint32_t num_pipes_log2 = util_logbase2(MAX2(num_pipes, 1u));
+         gb_addr_cfg = (num_pipes_log2 & 0x7u) | (0u << 3) | (1u << 6);
+      }
    }
    amdinfo.gb_addr_cfg = gb_addr_cfg;
    ac_fill_tiling_info(info, &amdinfo);
@@ -396,7 +607,59 @@ radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_
    ws_info->syncobj_sync_type = radv_ioaccel_sync_type;
    ws_info->global_priority_mask = BITFIELD_BIT(RADEON_CTX_PRIORITY_MEDIUM);
 
+   const char *info_log = getenv("ACCELVK_INFO_LOG");
+   if (info_log && info_log[0] == '1') {
+      fprintf(stderr,
+              "radv-ioaccel: probed %s [pci=0x%04x rev=0x%02x ext_rev=0x%02x gfx=%u.%u sdma=%u.%u] "
+              "se=%u sa=%u cu=%u (reported=%u) tcc=%u rb=%u gb_addr_cfg=0x%08x addr32_hi=0x%08x vram=%lluMiB\n",
+              chip ? chip->arch_name : marketing_name, pci_id, pci_rev, dev_info.external_rev,
+              gfx_maj, gfx_min, sdma_maj, sdma_min, info->max_se, info->max_sa_per_se,
+              info->num_cu, reported_num_cu, info->num_tcc_blocks, info->max_render_backends,
+              info->gb_addr_config, info->address32_hi,
+              (unsigned long long)(cfg_vram / (1024ULL * 1024ULL)));
+   }
+
    return VK_SUCCESS;
+}
+
+VkResult
+radv_ioaccel_winsys_query_info_idx(uint32_t gpu_index, bool cache_compat,
+                                   struct radeon_winsys_info *ws_info)
+{
+   memset(ws_info, 0, sizeof(*ws_info));
+
+   radv_ioaccel_api_t api;
+   if (!radv_ioaccel_api_load(&api))
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
+   const struct radv_ioaccel_backend_ops *backend = NULL;
+   io_service_t svc = open_amd_ioaccelerator_service(gpu_index, &backend);
+   if (!svc || !backend) {
+      if (svc)
+         IOObjectRelease(svc);
+      radv_ioaccel_api_unload(&api);
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+
+   CFTypeRef dev = api.dev_create(svc);
+   if (!dev) {
+      IOObjectRelease(svc);
+      radv_ioaccel_api_unload(&api);
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+
+   VkResult res = backend->query_hw_info(&api, svc, dev, cache_compat, ws_info);
+
+   CFRelease(dev);
+   IOObjectRelease(svc);
+   radv_ioaccel_api_unload(&api);
+   return res;
+}
+
+VkResult
+radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *ws_info)
+{
+   return radv_ioaccel_winsys_query_info_idx(0u, cache_compat, ws_info);
 }
 
 IOReturn
@@ -1314,13 +1577,15 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
 }
 
 VkResult
-radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys **out_ws)
+radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *info,
+                               struct radeon_winsys **out_ws)
 {
    struct radv_ioaccel_winsys *ws = calloc(1, sizeof(*ws));
    if (!ws)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    ws->info = *info;
+   ws->gpu_index = gpu_index;
    atomic_init(&ws->allocated_vram, 0);
    atomic_init(&ws->allocated_gtt, 0);
    pthread_mutex_init(&ws->bo_list_mtx, NULL);
@@ -1329,11 +1594,17 @@ radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys 
    for (unsigned p = 0; p < RADV_IOACCEL_SLAB_NUM_POOLS; p++)
       list_inithead(&ws->slab_pools[p]);
    pthread_mutex_init(&ws->va_mtx, NULL);
-   /* 32-bit VA window inside 0x00000004_xxxxxxxx (matches address32_hi = 0x4) */
-   util_vma_heap_init(&ws->va_heap_32bit, 0x0000000480000000ULL, 0x7FFF0000ULL);
+
+   /* Derive 32-bit and 64-bit VMA apertures dynamically from probed info->address32_hi
+    * (e.g. address32_hi=0x4 -> 32-bit [0x4_80000000, +2 GiB), 64-bit [0x8_00000000, +96 GiB)).
+    */
+   uint64_t addr32_base = (((uint64_t)(ws->info.address32_hi ? ws->info.address32_hi : 0x4u)) << 32) +
+                          0x80000000ULL;
+   uint64_t addr64_base = MAX2(0x0000000800000000ULL,
+                               (((uint64_t)(ws->info.address32_hi ? ws->info.address32_hi : 0x4u) + 4ULL) << 32));
+   util_vma_heap_init(&ws->va_heap_32bit, addr32_base, 0x7FFF0000ULL);
    ws->va_heap_32bit.alloc_high = false;
-   /* 64-bit VA window [0x800000000, 0x2000000000) (96 GiB) for large / >4KB-aligned VRAM & GTT BOs */
-   util_vma_heap_init(&ws->va_heap_64bit, 0x0000000800000000ULL, 0x1800000000ULL);
+   util_vma_heap_init(&ws->va_heap_64bit, addr64_base, 0x1800000000ULL);
    ws->va_heap_64bit.alloc_high = false;
    pthread_mutex_init(&ws->global_inflight_mtx, NULL);
    pthread_cond_init(&ws->global_inflight_cond, NULL);
@@ -1342,8 +1613,8 @@ radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys 
    if (!radv_ioaccel_api_load(&ws->api))
       goto fail;
 
-   ws->svc = find_amd_ioaccelerator_service();
-   if (!ws->svc)
+   ws->svc = open_amd_ioaccelerator_service(gpu_index, &ws->backend);
+   if (!ws->svc || !ws->backend || !ws->backend->supported)
       goto fail;
 
    ws->dev = ws->api.dev_create(ws->svc);
@@ -1384,7 +1655,8 @@ radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys 
    ws->base.unreserve_vmid = radv_ioaccel_unreserve_vmid;
 
    radv_ioaccel_cs_init_functions(ws);
-   radv_ioaccel_cs_init_restore_ib(ws);
+   if (ws->backend->init_restore_ib)
+      ws->backend->init_restore_ib(ws);
 
    *out_ws = &ws->base;
    return VK_SUCCESS;
@@ -1392,4 +1664,10 @@ radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys 
 fail:
    radv_ioaccel_winsys_destroy(&ws->base);
    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+VkResult
+radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys **out_ws)
+{
+   return radv_ioaccel_winsys_create_idx(0u, info, out_ws);
 }

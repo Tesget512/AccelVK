@@ -6,7 +6,7 @@
  * MTLCommandQueue / MTLBlitCommandEncoder, zero CPU readback / unpack / memcpy.
  * All 3D rendering and format-converting blits execute 100% on Mesa RADV + ACO over IOAccelerator.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #import <CoreFoundation/CoreFoundation.h>

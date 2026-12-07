@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * AccelVK Gate 1 Hardware Handshake Probe
  * Clean-room user-space RDNA2 PM4 submission via IOAccelerator (zero Metal.framework linkage).

@@ -5,7 +5,7 @@
  * IOAccelMTLEvent (sel=13/14) for GPU-to-GPU cross-queue ordering.
  * Mesa's vk_sync_timeline automatically wraps this for timeline semaphores.
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include "radv_ioaccel_winsys.h"
