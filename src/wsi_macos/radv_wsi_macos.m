@@ -1245,11 +1245,18 @@ radv_AcquireNextImage2KHR(VkDevice _device, const VkAcquireNextImageInfoKHR *pAc
    /* Wait only for the target swapchain image's previous GPU blit to complete (safe slot reuse) */
    struct radv_macos_swapchain_image *img = &sc->images[idx];
    if (img->completed_seq < img->submitted_seq && !sc->present_thread_stop) {
-      struct timespec ts;
-      clock_gettime(CLOCK_REALTIME, &ts);
-      ts.tv_sec += 5;
+      uint64_t deadline_ns = wsi_monotonic_ns() + RADV_MACOS_WSI_FENCE_TIMEOUT_NS;
       while (img->completed_seq < img->submitted_seq && !sc->present_thread_stop) {
-         if (pthread_cond_timedwait(&sc->seq_cond, &sc->lock, &ts) == ETIMEDOUT)
+         uint64_t now_ns = wsi_monotonic_ns();
+         if (now_ns >= deadline_ns)
+            break;
+         uint64_t rem_ns = deadline_ns - now_ns;
+         struct timespec rel_ts = {
+            .tv_sec = (time_t)(rem_ns / 1000000000ULL),
+            .tv_nsec = (long)(rem_ns % 1000000000ULL),
+         };
+         if (pthread_cond_timedwait_relative_np(&sc->seq_cond, &sc->lock, &rel_ts) == ETIMEDOUT &&
+             wsi_monotonic_ns() >= deadline_ns)
             break;
       }
    }
@@ -1378,9 +1385,7 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       /* Fallback: wait for any non-in-flight pool slot so we never overwrite an active GPU blit */
       if (chosen_pool < 0) {
          pthread_mutex_lock(&sc->lock);
-         struct timespec ts;
-         clock_gettime(CLOCK_REALTIME, &ts);
-         ts.tv_sec += 5;
+         uint64_t deadline_ns = wsi_monotonic_ns() + RADV_MACOS_WSI_FENCE_TIMEOUT_NS;
          while (chosen_pool < 0 && !sc->present_thread_stop) {
             for (uint32_t k = 0; k < sc->iosurface_pool_count; k++) {
                uint32_t pool_idx = (sc->next_pool_idx + k) % sc->iosurface_pool_count;
@@ -1392,7 +1397,16 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
                }
             }
             if (chosen_pool < 0) {
-               if (pthread_cond_timedwait(&sc->pool_cond, &sc->lock, &ts) == ETIMEDOUT)
+               uint64_t now_ns = wsi_monotonic_ns();
+               if (now_ns >= deadline_ns)
+                  break;
+               uint64_t rem_ns = deadline_ns - now_ns;
+               struct timespec rel_ts = {
+                  .tv_sec = (time_t)(rem_ns / 1000000000ULL),
+                  .tv_nsec = (long)(rem_ns % 1000000000ULL),
+               };
+               if (pthread_cond_timedwait_relative_np(&sc->pool_cond, &sc->lock, &rel_ts) == ETIMEDOUT &&
+                   wsi_monotonic_ns() >= deadline_ns)
                   break;
             }
          }
@@ -1508,13 +1522,12 @@ radv_WaitForPresentKHR(VkDevice _device, VkSwapchainKHR _swapchain,
          rem_ns = MIN2(deadline_ns - now_ns, RADV_MACOS_WSI_FENCE_TIMEOUT_NS);
       }
 
-      struct timespec ts;
-      clock_gettime(CLOCK_REALTIME, &ts);
-      uint64_t total_ns = (uint64_t)ts.tv_nsec + rem_ns;
-      ts.tv_sec += (time_t)(total_ns / 1000000000ULL);
-      ts.tv_nsec = (long)(total_ns % 1000000000ULL);
+      struct timespec rel_ts = {
+         .tv_sec = (time_t)(rem_ns / 1000000000ULL),
+         .tv_nsec = (long)(rem_ns % 1000000000ULL),
+      };
 
-      pthread_cond_timedwait(&sc->present_id_cond, &sc->lock, &ts);
+      pthread_cond_timedwait_relative_np(&sc->present_id_cond, &sc->lock, &rel_ts);
    }
 
    VkResult res;

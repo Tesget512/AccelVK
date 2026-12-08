@@ -29,6 +29,15 @@ struct radeon_winsys_info {
    uint32_t global_priority_mask;
 };
 
+struct radeon_winsys_heap_info {
+   uint64_t allocated_vram;
+   uint64_t vram_usage;
+   uint64_t allocated_vram_vis;
+   uint64_t vram_vis_usage;
+   uint64_t allocated_gtt;
+   uint64_t gtt_usage;
+};
+
 enum radv_ioaccel_driver_family {
    RADV_IOACCEL_DRV_UNKNOWN = 0,
    RADV_IOACCEL_DRV_X6000 = 1, /* AMDRadeonX6000.kext: RDNA1 (Navi 1x) + RDNA2 (Navi 2x) */
@@ -43,6 +52,11 @@ VkResult radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_
                                         struct radeon_winsys **out_ws);
 VkResult radv_ioaccel_winsys_query_info(bool cache_compat, struct radeon_winsys_info *info);
 VkResult radv_ioaccel_winsys_create(const struct radeon_info *info, struct radeon_winsys **out_ws);
+void radv_ioaccel_winsys_query_heap_info(uint32_t gpu_index, struct radeon_winsys_heap_info *heap_info);
+bool radv_ioaccel_winsys_query_cpu_gpu_times(struct radeon_winsys *_ws,
+                                             uint64_t *out_cpu_mach_ns,
+                                             uint64_t *out_gpu_ticks);
+bool radv_ioaccel_winsys_is_device_lost(struct radeon_winsys *_ws);
 
 /* IOAccelerator Clean-Room ABI definitions (empirically verified in Gate 0-3A) */
 #define RADV_IOACCEL_NEW_RESOURCE_ARGS_SIZE 0x988u
@@ -195,19 +209,22 @@ enum radv_ioaccel_vma_heap_id {
    RADV_IOACCEL_VMA_64BIT = 2,
 };
 
-#define RADV_IOACCEL_SLAB_SIZE       (4u * 1024u * 1024u) /* 4 MiB parent slab */
+#define RADV_IOACCEL_SLAB_SIZE_64BIT (8u * 1024u * 1024u) /* 8 MiB parent slab (64-bit pools) */
+#define RADV_IOACCEL_SLAB_SIZE_32BIT (4u * 1024u * 1024u) /* 4 MiB parent slab (32-bit & VRAM_VIS pools) */
+#define RADV_IOACCEL_SLAB_SIZE       RADV_IOACCEL_SLAB_SIZE_32BIT
 #define RADV_IOACCEL_SLAB_MAX_ALLOC  (256u * 1024u)       /* suballocate BOs <= 256 KiB */
-#define RADV_IOACCEL_SLAB_MAX_ALIGN  (64u * 1024u)        /* up to 64 KiB alignment */
+#define RADV_IOACCEL_SLAB_MAX_ALIGN  (256u * 1024u)       /* up to 256 KiB alignment */
 #define RADV_IOACCEL_SLAB_MAX_CACHED 2u                   /* keep up to 2 empty slabs per pool */
 
 enum radv_ioaccel_slab_pool_id {
-   RADV_IOACCEL_SLAB_CS_IB = 0,   /* GTT WB 64-bit, CS IBs only (flags=0x0 in ResourceGroup) */
-   RADV_IOACCEL_SLAB_GTT_WB = 1,  /* GTT WB 64-bit, general data */
-   RADV_IOACCEL_SLAB_GTT_WC = 2,  /* GTT WC 64-bit, upload data */
-   RADV_IOACCEL_SLAB_GTT_32 = 3,  /* GTT WB 32-bit, descriptors/events/pipelines */
-   RADV_IOACCEL_SLAB_VRAM_64 = 4, /* Private VRAM 64-bit */
-   RADV_IOACCEL_SLAB_VRAM_32 = 5, /* Private VRAM 32-bit */
-   RADV_IOACCEL_SLAB_NUM_POOLS = 6,
+   RADV_IOACCEL_SLAB_CS_IB = 0,    /* GTT WB 64-bit, CS IBs only (flags=0x0 in ResourceGroup) */
+   RADV_IOACCEL_SLAB_GTT_WB = 1,   /* GTT WB 64-bit, general data */
+   RADV_IOACCEL_SLAB_GTT_WC = 2,   /* GTT WC 64-bit, upload data */
+   RADV_IOACCEL_SLAB_GTT_32 = 3,   /* GTT WB 32-bit, descriptors/events/pipelines */
+   RADV_IOACCEL_SLAB_VRAM_64 = 4,  /* Private VRAM 64-bit */
+   RADV_IOACCEL_SLAB_VRAM_32 = 5,  /* Private VRAM 32-bit */
+   RADV_IOACCEL_SLAB_VRAM_VIS = 6, /* Small BAR VRAM_VIS (SysMem WC + VRAM_VIS accounting) */
+   RADV_IOACCEL_SLAB_NUM_POOLS = 7,
 };
 
 struct radv_ioaccel_slab;
@@ -219,6 +236,7 @@ struct radv_ioaccel_bo {
    uint32_t rsrc_id;
    uint64_t alloc_size;
    bool is_vram;
+   bool is_vram_vis;
    uint8_t vma_heap_id;
    uint64_t vma_addr;
    uint64_t vma_size;
@@ -229,7 +247,8 @@ struct radv_ioaccel_bo {
 
 struct radv_ioaccel_slab {
    struct radv_ioaccel_bo *parent_bo; /* real IOAccelResource tracked on ws->bo_list */
-   struct util_vma_heap sub_heap;     /* manages [parent_bo->base.va, +RADV_IOACCEL_SLAB_SIZE) */
+   struct util_vma_heap sub_heap;     /* manages [parent_bo->base.va, +slab_size) */
+   uint64_t slab_size;
    uint32_t active_allocs;
    uint8_t pool_id;
    struct list_head link;
@@ -268,16 +287,20 @@ struct radv_ioaccel_winsys {
    struct list_head bo_list;
    uint32_t bo_count;
 
-   /* 4 MiB Slab Suballocator pools for small (<= 256 KiB) BOs:
+   /* Slab Suballocator pools for small (<= 256 KiB) BOs (8 MiB 64-bit / 4 MiB 32-bit & VRAM_VIS):
     * Only parent slabs live on ws->bo_list and in IOAccelResourceGroup, safely
     * cutting per-submit resource counts by ~80% with zero VMPT contract violation.
     */
    pthread_mutex_t slab_mtx;
    struct list_head slab_pools[RADV_IOACCEL_SLAB_NUM_POOLS];
    uint32_t slab_empty_count[RADV_IOACCEL_SLAB_NUM_POOLS];
+   uint32_t slab_pool_count[RADV_IOACCEL_SLAB_NUM_POOLS];
 
    atomic_uint_fast64_t allocated_vram;
+   atomic_uint_fast64_t allocated_vram_vis;
    atomic_uint_fast64_t allocated_gtt;
+
+   atomic_bool device_lost;
 
    pthread_mutex_t va_mtx;
    struct util_vma_heap va_heap_32bit;
@@ -319,7 +342,7 @@ struct radv_ioaccel_ctx {
    uint32_t rsrc_cap;
 };
 
-#define RADV_IOACCEL_TIMELINE_HIST 32u
+#define RADV_IOACCEL_TIMELINE_HIST 256u
 
 struct radv_ioaccel_sync_state {
    atomic_int refcount;

@@ -63,8 +63,7 @@ if [ ! -f "${BUILD_DIR}/build.ninja" ]; then
         -Degl=disabled \
         -Dshared-glapi=disabled \
         -Dbuildtype=release \
-        -Dwerror=false \
-        -Dradv-build-id=acce1000202600000000000000003b01
+        -Dwerror=false
 fi
 
 echo "[AccelVK] Building libvulkan_radeon.dylib..."

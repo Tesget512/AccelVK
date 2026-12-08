@@ -234,15 +234,24 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
       return VK_SUCCESS;
    }
 
+   if (st->ws && atomic_load_explicit(&st->ws->device_lost, memory_order_acquire)) {
+      pthread_mutex_unlock(&st->mtx);
+      return VK_ERROR_DEVICE_LOST;
+   }
+
    if (abs_timeout_ns == 0) {
       pthread_mutex_unlock(&st->mtx);
       return VK_TIMEOUT;
    }
 
    /* Mesa passes abs_timeout_ns on os_time_get_nano() (CLOCK_MONOTONIC) clock;
-    * convert remaining delta to CLOCK_REALTIME for pthread_cond_timedwait.
+    * wait with monotonic relative timeout (immune to CLOCK_REALTIME wall-clock jumps).
     */
    while (!sync_is_ready_locked(st, wait_value, wait_flags)) {
+      if (st->ws && atomic_load_explicit(&st->ws->device_lost, memory_order_acquire)) {
+         pthread_mutex_unlock(&st->mtx);
+         return VK_ERROR_DEVICE_LOST;
+      }
       int64_t now_ns = os_time_get_nano();
       uint64_t rel_ns;
       if (abs_timeout_ns == UINT64_MAX) {
@@ -256,13 +265,12 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
             rel_ns = RADV_IOACCEL_WAIT_TIMEOUT_NS;
       }
 
-      struct timespec ts;
-      clock_gettime(CLOCK_REALTIME, &ts);
-      uint64_t total_ns = (uint64_t)ts.tv_nsec + rel_ns;
-      ts.tv_sec += (time_t)(total_ns / 1000000000ULL);
-      ts.tv_nsec = (long)(total_ns % 1000000000ULL);
+      struct timespec rel_ts = {
+         .tv_sec = (time_t)(rel_ns / 1000000000ULL),
+         .tv_nsec = (long)(rel_ns % 1000000000ULL),
+      };
 
-      int rc = pthread_cond_timedwait(&st->cond, &st->mtx, &ts);
+      int rc = pthread_cond_timedwait_relative_np(&st->cond, &st->mtx, &rel_ts);
       if (rc == ETIMEDOUT && !sync_is_ready_locked(st, wait_value, wait_flags)) {
          if (abs_timeout_ns != UINT64_MAX && (uint64_t)os_time_get_nano() >= abs_timeout_ns) {
             pthread_mutex_unlock(&st->mtx);
