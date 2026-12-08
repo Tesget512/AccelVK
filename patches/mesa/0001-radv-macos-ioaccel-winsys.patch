@@ -317,7 +317,7 @@ index bc59e7a..53d5346 100644
    # DevDriver Meson subproject for RDP integration - it has to come before 'common'
    dep_devdriver = dependency(
 diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
-index 12690a2..47a4370 100644
+index 12690a2..28fc4a7 100644
 --- a/src/amd/vulkan/meson.build
 +++ b/src/amd/vulkan/meson.build
 @@ -220,7 +220,7 @@ libradv_files = files(
@@ -344,7 +344,7 @@ index 12690a2..47a4370 100644
  endif
  
  radv_with_llvm_backend = amd_with_llvm and not with_mesa_ndebug
-@@ -248,8 +256,19 @@ subdir('bvh')
+@@ -248,8 +256,21 @@ subdir('bvh')
  subdir('layers')
  
  radv_deps = []
@@ -356,6 +356,8 @@ index 12690a2..47a4370 100644
 +  radv_link_args += [
 +    '-framework', 'IOKit',
 +    '-framework', 'CoreFoundation',
++    '-framework', 'CoreGraphics',
++    '-framework', 'CoreVideo',
 +    '-framework', 'QuartzCore',
 +    '-framework', 'IOSurface',
 +    '-framework', 'Foundation',
@@ -364,7 +366,7 @@ index 12690a2..47a4370 100644
  
  if with_amdgpu_virtio
    radv_flags += '-DHAVE_AMDGPU_VIRTIO'
-@@ -304,9 +323,11 @@ libvulkan_radeon = shared_library(
+@@ -304,9 +325,11 @@ libvulkan_radeon = shared_library(
      idep_radv_tracepoints,
    ],
    c_args : [no_override_init_args, radv_flags, c_msvc_compat_args],
@@ -619,10 +621,10 @@ index dcc1717..a725afe 100644
  
        if (result != VK_SUCCESS) {
 diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
-index f5a9aad..ae877d9 100644
+index f5a9aad..d868394 100644
 --- a/src/amd/vulkan/radv_instance.c
 +++ b/src/amd/vulkan/radv_instance.c
-@@ -239,6 +239,11 @@ static const struct vk_instance_extension_table radv_instance_extensions_support
+@@ -239,6 +239,12 @@ static const struct vk_instance_extension_table radv_instance_extensions_support
     .EXT_display_surface_counter = true,
     .EXT_acquire_drm_display = true,
  #endif
@@ -630,11 +632,12 @@ index f5a9aad..ae877d9 100644
 +   .KHR_get_surface_capabilities2 = true,
 +   .KHR_surface = true,
 +   .EXT_metal_surface = true,
++   .EXT_swapchain_colorspace = true,
 +#endif
  #ifndef VK_USE_PLATFORM_WIN32_KHR
     .EXT_headless_surface = true,
  #endif
-@@ -397,7 +402,11 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+@@ -397,7 +403,11 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
           fprintf(stderr, "radv: Failed to open log file: %s.\n", filename);
     }
  
