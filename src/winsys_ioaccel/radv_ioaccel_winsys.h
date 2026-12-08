@@ -255,6 +255,8 @@ struct radv_ioaccel_slab {
 };
 
 #define RADV_IOACCEL_SHMEM_POOL_MAX 64u
+#define RADV_IOACCEL_PAYLOAD_POOL_MAX 64u
+#define RADV_IOACCEL_PAYLOAD_INLINE_SIGS 4u
 
 typedef struct {
    uint32_t id;
@@ -263,6 +265,24 @@ typedef struct {
 } radv_ioaccel_shmem_entry_t;
 
 struct radv_ioaccel_winsys;
+struct radv_ioaccel_ctx;
+struct radv_ioaccel_sync_state;
+
+struct radv_ioaccel_submit_payload {
+   struct radv_ioaccel_ctx *ctx;
+   enum amd_ip_type ip;
+   uint32_t kcmd_id;
+   void *kcmd_va;
+   uint32_t kcmd_sz;
+   uint32_t seg_id;
+   void *seg_va;
+   uint32_t seg_sz;
+   uint32_t signal_count;
+   struct radv_ioaccel_sync_state **signal_states;
+   uint64_t *signal_gens;
+   struct radv_ioaccel_sync_state *inline_states[RADV_IOACCEL_PAYLOAD_INLINE_SIGS];
+   uint64_t inline_gens[RADV_IOACCEL_PAYLOAD_INLINE_SIGS];
+};
 
 struct radv_ioaccel_backend_ops {
    const char *name;
@@ -286,6 +306,22 @@ struct radv_ioaccel_winsys {
    pthread_mutex_t bo_list_mtx;
    struct list_head bo_list;
    uint32_t bo_count;
+   uint64_t bo_list_gen;
+
+   /* Cached flat snapshot of all live parent BOs (rebuilt under bo_list_mtx only when bo_list_gen changes) */
+   uint64_t bo_snap_gen;
+   uint32_t *bo_snap_ids;
+   radv_ioaccel_rsrc_group_t *bo_snap_groups;
+   uint32_t bo_snap_count;
+   uint32_t bo_snap_num_groups;
+   uint32_t bo_snap_cap;
+   uint32_t bo_snap_group_cap;
+
+   /* RCU-style reader/writer guard: submits hold rdlock across cq_submit (concurrent across GFX/Compute/SDMA,
+    * zero per-BO CFRetain/CFRelease); buffer_destroy_raw takes wrlock barrier only when active_submits > 0.
+    */
+   pthread_rwlock_t bo_destroy_rwlock;
+   atomic_uint_fast32_t active_submits;
 
    /* Slab Suballocator pools for small (<= 256 KiB) BOs (8 MiB 64-bit / 4 MiB 32-bit & VRAM_VIS):
     * Only parent slabs live on ws->bo_list and in IOAccelResourceGroup, safely
@@ -308,12 +344,18 @@ struct radv_ioaccel_winsys {
 
    pthread_mutex_t global_inflight_mtx;
    pthread_cond_t global_inflight_cond;
-   uint64_t global_inflight_count;
+   atomic_uint_fast64_t global_inflight_count;
+   atomic_uint_fast32_t global_inflight_waiters;
 
    /* Reusable device shmem pool for kcmd/seg buffers (eliminates per-submit shmem_new/del traps) */
    pthread_mutex_t shmem_pool_mtx;
    radv_ioaccel_shmem_entry_t shmem_pool[RADV_IOACCEL_SHMEM_POOL_MAX];
    uint32_t shmem_pool_count;
+
+   /* Reusable submit completion payload pool (eliminates per-submit calloc/free) */
+   pthread_mutex_t payload_pool_mtx;
+   struct radv_ioaccel_submit_payload *payload_pool[RADV_IOACCEL_PAYLOAD_POOL_MAX];
+   uint32_t payload_pool_count;
 
    /* Pre-recorded GFX10.3 postamble IB restoring shared-ring persistent registers for Metal/WindowServer */
    struct radv_ioaccel_bo *gfx_restore_ib;
@@ -324,22 +366,31 @@ struct radv_ioaccel_winsys {
    struct radv_ioaccel_bo *nop_ib_sdma;
 };
 
+struct radv_ioaccel_submit_scratch {
+   pthread_mutex_t mtx;
+   uint32_t *rsrc_ids;
+   radv_ioaccel_rsrc_group_t *rsrc_groups;
+   uint32_t rsrc_cap;
+   uint32_t group_cap;
+   uint32_t rsrc_count;
+   uint32_t num_groups;
+   uint64_t cached_bo_gen;
+};
+
 struct radv_ioaccel_ctx {
    struct radv_ioaccel_winsys *ws;
+   pthread_mutex_t cq_init_mtx;
    CFTypeRef cq[AMD_NUM_IP_TYPES];
    dispatch_queue_t dq[AMD_NUM_IP_TYPES];
+   atomic_bool cq_ready[AMD_NUM_IP_TYPES];
 
-   pthread_mutex_t inflight_mtx;
-   pthread_cond_t inflight_cond;
-   uint64_t inflight_count[AMD_NUM_IP_TYPES];
+   pthread_mutex_t inflight_mtx[AMD_NUM_IP_TYPES];
+   pthread_cond_t inflight_cond[AMD_NUM_IP_TYPES];
+   atomic_uint_fast64_t inflight_count[AMD_NUM_IP_TYPES];
+   atomic_uint_fast32_t inflight_waiters[AMD_NUM_IP_TYPES];
 
-   /* Per-context reusable BO-snapshot arrays (eliminates 4x malloc/free per submit_ib_chunk) */
-   pthread_mutex_t submit_scratch_mtx;
-   uint32_t *rsrc_ids;
-   uint64_t *rsrc_sizes;
-   uint16_t *rsrc_flags;
-   CFTypeRef *rsrc_refs;
-   uint32_t rsrc_cap;
+   /* Per-IP BO-snapshot scratch (eliminates GFX vs Compute CPU lock contention) */
+   struct radv_ioaccel_submit_scratch scratch[AMD_NUM_IP_TYPES];
 };
 
 #define RADV_IOACCEL_TIMELINE_HIST 256u
@@ -354,9 +405,17 @@ struct radv_ioaccel_sync_state {
    uint64_t value;         /* timeline mode: completed value */
    uint64_t pending_value; /* timeline mode: highest submitted or completed value */
 
+   /* Lock-free fast-path mirrors (updated under mtx with release semantics) */
+   atomic_bool fast_signaled;
+   atomic_bool fast_pending;
+   atomic_uint_fast64_t fast_value;
+   atomic_uint_fast64_t fast_pending_value;
+   atomic_uint_fast32_t waiters;
+
    struct radv_ioaccel_winsys *ws;
    radv_ioaccel_mtlevent_t ev;
    bool has_ev;
+   atomic_bool has_ev_ready;
    bool ev_pending;
    uint64_t ev_val;
 
@@ -406,6 +465,9 @@ bool radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, st
 void radv_ioaccel_cs_init_functions(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_cs_fini_restore_ib(struct radv_ioaccel_winsys *ws);
+bool radv_ioaccel_ctx_ensure_cq(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip);
+struct radv_ioaccel_submit_payload *radv_ioaccel_payload_acquire(struct radv_ioaccel_winsys *ws);
+void radv_ioaccel_payload_release(struct radv_ioaccel_winsys *ws, struct radv_ioaccel_submit_payload *p);
 
 VkResult radv_ioaccel_winsys_import_iosurface(struct radeon_winsys *_ws,
                                               uint32_t iosurface_id,

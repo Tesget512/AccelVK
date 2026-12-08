@@ -430,9 +430,12 @@ struct submit_ib_desc {
    uint32_t rsrc_id;
 };
 
+#define RADV_IOACCEL_INLINE_IBS   16u
+#define RADV_IOACCEL_INLINE_SYNCS 8u
+
 static bool
 append_cs_list(struct ac_cmdbuf **list, unsigned count, struct submit_ib_desc **out_ibs,
-               unsigned *out_num, unsigned *out_cap)
+               struct submit_ib_desc *stack_ibs, unsigned *out_num, unsigned *out_cap)
 {
    for (unsigned i = 0; i < count; i++) {
       if (!list[i])
@@ -444,8 +447,15 @@ append_cs_list(struct ac_cmdbuf **list, unsigned count, struct submit_ib_desc **
          if (!ib->bo || ib->cdw == 0 || ib->chained_from_prev)
             continue;
          if (*out_num == *out_cap) {
-            unsigned nc = MAX2(8u, (*out_cap) * 2u);
-            struct submit_ib_desc *n_ibs = realloc(*out_ibs, nc * sizeof(**out_ibs));
+            unsigned nc = MAX2(RADV_IOACCEL_INLINE_IBS * 2u, (*out_cap) * 2u);
+            struct submit_ib_desc *n_ibs;
+            if (*out_ibs == stack_ibs) {
+               n_ibs = malloc(nc * sizeof(**out_ibs));
+               if (n_ibs)
+                  memcpy(n_ibs, stack_ibs, (*out_num) * sizeof(**out_ibs));
+            } else {
+               n_ibs = realloc(*out_ibs, nc * sizeof(**out_ibs));
+            }
             if (!n_ibs)
                return false;
             *out_ibs = n_ibs;
@@ -461,19 +471,65 @@ append_cs_list(struct ac_cmdbuf **list, unsigned count, struct submit_ib_desc **
    return true;
 }
 
-struct submit_completion_payload {
-   struct radv_ioaccel_ctx *ctx;
-   enum amd_ip_type ip;
-   uint32_t kcmd_id;
-   void *kcmd_va;
-   uint32_t kcmd_sz;
-   uint32_t seg_id;
-   void *seg_va;
-   uint32_t seg_sz;
-   uint32_t signal_count;
-   struct radv_ioaccel_sync_state **signal_states;
-   uint64_t *signal_gens;
+static const radv_ioaccel_fence_block_t kNoopSchedBlock = ^(uint64_t t1, uint64_t t2, uint32_t st) {
+   (void)t1;
+   (void)t2;
+   (void)st;
 };
+
+static bool
+sync_ws_bo_snapshot_locked(struct radv_ioaccel_winsys *ws)
+{
+   if (ws->bo_snap_gen == ws->bo_list_gen)
+      return true;
+
+   uint32_t cnt = ws->bo_count;
+   uint32_t num_groups = (cnt + 5u) / 6u;
+   if (cnt > ws->bo_snap_cap) {
+      uint32_t nc = MAX2(cnt + 128u, ws->bo_snap_cap * 2u);
+      uint32_t *n_ids = realloc(ws->bo_snap_ids, nc * sizeof(uint32_t));
+      if (!n_ids)
+         return false;
+      ws->bo_snap_ids = n_ids;
+      ws->bo_snap_cap = nc;
+   }
+   if (num_groups > ws->bo_snap_group_cap) {
+      uint32_t ngc = MAX2(num_groups + 32u, ws->bo_snap_group_cap * 2u);
+      radv_ioaccel_rsrc_group_t *n_grps = realloc(ws->bo_snap_groups, ngc * sizeof(*n_grps));
+      if (!n_grps)
+         return false;
+      ws->bo_snap_groups = n_grps;
+      ws->bo_snap_group_cap = ngc;
+   }
+
+   uint32_t idx = 0;
+   uint32_t g = 0, slot = 0;
+   list_for_each_entry(struct radv_ioaccel_bo, bo, &ws->bo_list, global_link) {
+      if (slot == 0)
+         memset(&ws->bo_snap_groups[g], 0, sizeof(radv_ioaccel_rsrc_group_t));
+      ws->bo_snap_ids[idx] = bo->rsrc_id;
+      ws->bo_snap_groups[g].resource_id[slot] = bo->rsrc_id;
+      ws->bo_snap_groups[g].resource_size[slot] = bo->alloc_size;
+      ws->bo_snap_groups[g].resource_flags[slot] = 0x09u;
+      idx++;
+      slot++;
+      if (slot == 6u) {
+         ws->bo_snap_groups[g].count = 6u;
+         ws->bo_snap_groups[g].next_group = (g + 1u < num_groups) ? (uint16_t)(g + 1u) : 0xFFFFu;
+         g++;
+         slot = 0;
+      }
+   }
+   if (slot > 0) {
+      ws->bo_snap_groups[g].count = (uint16_t)slot;
+      ws->bo_snap_groups[g].next_group = 0xFFFFu;
+      g++;
+   }
+   ws->bo_snap_count = idx;
+   ws->bo_snap_num_groups = g;
+   ws->bo_snap_gen = ws->bo_list_gen;
+   return true;
+}
 
 static bool
 cs_perf_enabled(void)
@@ -562,20 +618,25 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
     * Pure-sync NOP relays carry zero GPU draw load and bypass backpressure stalls.
     */
    uint64_t t_bp0 = perf ? t_all0 : 0;
-   if (ip == AMD_IP_GFX && !is_nop_sync) {
+   if (ip == AMD_IP_GFX && !is_nop_sync &&
+       atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_acquire) >= RADV_IOACCEL_MAX_GFX_INFLIGHT) {
       uint64_t deadline_ns = cs_mono_ns() + 2ULL * 1000000000ULL;
-      pthread_mutex_lock(&ctx->inflight_mtx);
-      while (ctx->inflight_count[AMD_IP_GFX] >= RADV_IOACCEL_MAX_GFX_INFLIGHT) {
+      pthread_mutex_lock(&ctx->inflight_mtx[AMD_IP_GFX]);
+      atomic_fetch_add_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
+      while (atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_seq_cst) >=
+             RADV_IOACCEL_MAX_GFX_INFLIGHT) {
          if (atomic_load_explicit(&ws->device_lost, memory_order_acquire)) {
-            pthread_mutex_unlock(&ctx->inflight_mtx);
+            atomic_fetch_sub_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
+            pthread_mutex_unlock(&ctx->inflight_mtx[AMD_IP_GFX]);
             return VK_ERROR_DEVICE_LOST;
          }
          uint64_t now_ns = cs_mono_ns();
          if (now_ns >= deadline_ns) {
             fprintf(stderr, "radv-ioaccel: GFX backpressure TIMEOUT (inflight=%llu), tripping device_lost\n",
-                    (unsigned long long)ctx->inflight_count[AMD_IP_GFX]);
+                    (unsigned long long)atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_relaxed));
             atomic_store_explicit(&ws->device_lost, true, memory_order_release);
-            pthread_mutex_unlock(&ctx->inflight_mtx);
+            atomic_fetch_sub_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
+            pthread_mutex_unlock(&ctx->inflight_mtx[AMD_IP_GFX]);
             return VK_ERROR_DEVICE_LOST;
          }
          uint64_t rem_ns = deadline_ns - now_ns;
@@ -583,80 +644,91 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
             .tv_sec = (time_t)(rem_ns / 1000000000ULL),
             .tv_nsec = (long)(rem_ns % 1000000000ULL),
          };
-         if (pthread_cond_timedwait_relative_np(&ctx->inflight_cond, &ctx->inflight_mtx, &rel_ts) == ETIMEDOUT &&
-             ctx->inflight_count[AMD_IP_GFX] >= RADV_IOACCEL_MAX_GFX_INFLIGHT &&
+         if (pthread_cond_timedwait_relative_np(&ctx->inflight_cond[AMD_IP_GFX],
+                                                &ctx->inflight_mtx[AMD_IP_GFX], &rel_ts) == ETIMEDOUT &&
+             atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_seq_cst) >=
+                RADV_IOACCEL_MAX_GFX_INFLIGHT &&
              cs_mono_ns() >= deadline_ns) {
             fprintf(stderr, "radv-ioaccel: GFX backpressure TIMEOUT (inflight=%llu), tripping device_lost\n",
-                    (unsigned long long)ctx->inflight_count[AMD_IP_GFX]);
+                    (unsigned long long)atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_relaxed));
             atomic_store_explicit(&ws->device_lost, true, memory_order_release);
-            pthread_mutex_unlock(&ctx->inflight_mtx);
+            atomic_fetch_sub_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
+            pthread_mutex_unlock(&ctx->inflight_mtx[AMD_IP_GFX]);
             return VK_ERROR_DEVICE_LOST;
          }
       }
-      pthread_mutex_unlock(&ctx->inflight_mtx);
+      atomic_fetch_sub_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
+      pthread_mutex_unlock(&ctx->inflight_mtx[AMD_IP_GFX]);
    }
    uint64_t t_bp1 = perf ? cs_mono_ns() : 0;
 
-   /* Snapshot all live BOs under bo_list_mtx using per-context reusable scratch arrays
-    * (eliminates 4x malloc/free per submit) and CFRetain their IOAccelResource refs
-    * until cq_submit returns.
+   /* Hold bo_destroy_rwlock (rd) across snapshot + cq_submit so buffer_destroy_raw cannot
+    * CFRelease any live parent BO before cq_submit finishes. Allows concurrent GFX/Compute/SDMA
+    * submits with zero per-BO CFRetain/CFRelease and zero missed/omitted parent BOs.
     */
    uint64_t t_snap0 = t_bp1;
-   pthread_mutex_lock(&ctx->submit_scratch_mtx);
+   pthread_rwlock_rdlock(&ws->bo_destroy_rwlock);
+   atomic_fetch_add_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+
+   struct radv_ioaccel_submit_scratch *scratch = &ctx->scratch[ip];
+   pthread_mutex_lock(&scratch->mtx);
    pthread_mutex_lock(&ws->bo_list_mtx);
-   uint32_t rsrc_count = ws->bo_count;
-   if (rsrc_count > ctx->rsrc_cap) {
-      uint32_t new_cap = MAX2(rsrc_count + 128u, ctx->rsrc_cap * 2u);
-      uint32_t *n_ids = realloc(ctx->rsrc_ids, new_cap * sizeof(uint32_t));
-      uint64_t *n_szs = realloc(ctx->rsrc_sizes, new_cap * sizeof(uint64_t));
-      uint16_t *n_fls = realloc(ctx->rsrc_flags, new_cap * sizeof(uint16_t));
-      CFTypeRef *n_refs = realloc(ctx->rsrc_refs, new_cap * sizeof(CFTypeRef));
-      if (!n_ids || !n_szs || !n_fls || !n_refs) {
-         if (n_ids) ctx->rsrc_ids = n_ids;
-         if (n_szs) ctx->rsrc_sizes = n_szs;
-         if (n_fls) ctx->rsrc_flags = n_fls;
-         if (n_refs) ctx->rsrc_refs = n_refs;
+   if (scratch->cached_bo_gen != ws->bo_list_gen) {
+      if (!sync_ws_bo_snapshot_locked(ws)) {
          pthread_mutex_unlock(&ws->bo_list_mtx);
-         pthread_mutex_unlock(&ctx->submit_scratch_mtx);
+         pthread_mutex_unlock(&scratch->mtx);
+         atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+         pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
-      ctx->rsrc_ids = n_ids;
-      ctx->rsrc_sizes = n_szs;
-      ctx->rsrc_flags = n_fls;
-      ctx->rsrc_refs = n_refs;
-      ctx->rsrc_cap = new_cap;
-   }
-   uint32_t *rsrc_ids = ctx->rsrc_ids;
-   uint64_t *rsrc_sizes = ctx->rsrc_sizes;
-   uint16_t *rsrc_flags = ctx->rsrc_flags;
-   CFTypeRef *rsrc_refs = ctx->rsrc_refs;
-   if (rsrc_count > 0) {
-      uint32_t idx = 0;
-      list_for_each_entry(struct radv_ioaccel_bo, bo, &ws->bo_list, global_link) {
-         bool is_ib = false;
-         for (uint32_t k = 0; k < ib_count; k++) {
-            if (ibs[k].rsrc_id == bo->rsrc_id) {
-               is_ib = true;
-               break;
-            }
+      uint32_t cnt = ws->bo_snap_count;
+      uint32_t ngrp = ws->bo_snap_num_groups;
+      if (cnt > scratch->rsrc_cap) {
+         uint32_t nc = MAX2(cnt + 128u, scratch->rsrc_cap * 2u);
+         uint32_t *n_ids = realloc(scratch->rsrc_ids, nc * sizeof(uint32_t));
+         if (!n_ids) {
+            pthread_mutex_unlock(&ws->bo_list_mtx);
+            pthread_mutex_unlock(&scratch->mtx);
+            atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+            pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
          }
-         rsrc_ids[idx] = bo->rsrc_id;
-         rsrc_sizes[idx] = bo->alloc_size;
-         rsrc_flags[idx] = is_ib ? 0x0u : 0x09u;
-         rsrc_refs[idx] = bo->ref ? CFRetain(bo->ref) : NULL;
-         idx++;
+         scratch->rsrc_ids = n_ids;
+         scratch->rsrc_cap = nc;
       }
-      rsrc_count = idx;
+      if (ngrp > scratch->group_cap) {
+         uint32_t ngc = MAX2(ngrp + 32u, scratch->group_cap * 2u);
+         radv_ioaccel_rsrc_group_t *n_grps = realloc(scratch->rsrc_groups, ngc * sizeof(*n_grps));
+         if (!n_grps) {
+            pthread_mutex_unlock(&ws->bo_list_mtx);
+            pthread_mutex_unlock(&scratch->mtx);
+            atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+            pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+         scratch->rsrc_groups = n_grps;
+         scratch->group_cap = ngc;
+      }
+      if (cnt > 0) {
+         memcpy(scratch->rsrc_ids, ws->bo_snap_ids, cnt * sizeof(uint32_t));
+         memcpy(scratch->rsrc_groups, ws->bo_snap_groups, ngrp * sizeof(radv_ioaccel_rsrc_group_t));
+      }
+      scratch->rsrc_count = cnt;
+      scratch->num_groups = ngrp;
+      scratch->cached_bo_gen = ws->bo_snap_gen;
    }
+   uint32_t rsrc_count = scratch->rsrc_count;
+   uint32_t num_groups = scratch->num_groups;
    pthread_mutex_unlock(&ws->bo_list_mtx);
    uint64_t t_snap1 = perf ? cs_mono_ns() : 0;
 
    if (rsrc_count == 0) {
-      pthread_mutex_unlock(&ctx->submit_scratch_mtx);
+      pthread_mutex_unlock(&scratch->mtx);
+      atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+      pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
-   uint32_t num_groups = (rsrc_count + 5u) / 6u;
    uint32_t seg_block_len = (uint32_t)(sizeof(radv_ioaccel_seglist_hdr_t) +
                                        sizeof(radv_ioaccel_seg_rsrc_hdr_t) +
                                        num_groups * sizeof(radv_ioaccel_rsrc_group_t));
@@ -686,11 +758,9 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
          radv_ioaccel_shmem_release(ws, kcmd_id, kcmd_va, kcmd_sz);
       if (seg_id)
          radv_ioaccel_shmem_release(ws, seg_id, seg_va, seg_sz);
-      for (uint32_t i = 0; i < rsrc_count; i++) {
-         if (rsrc_refs[i])
-            CFRelease(rsrc_refs[i]);
-      }
-      pthread_mutex_unlock(&ctx->submit_scratch_mtx);
+      pthread_mutex_unlock(&scratch->mtx);
+      atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+      pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -762,20 +832,34 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    rh->resource_group_count = num_groups;
    soff += sizeof(*rh);
 
-   uint32_t ridx = 0;
-   for (uint32_t g = 0; g < num_groups; g++) {
-      radv_ioaccel_rsrc_group_t *rg = (radv_ioaccel_rsrc_group_t *)(sp + soff);
-      uint32_t cnt = (rsrc_count - ridx > 6u) ? 6u : (rsrc_count - ridx);
-      for (uint32_t j = 0; j < cnt; j++) {
-         rg->resource_id[j] = rsrc_ids[ridx];
-         rg->resource_size[j] = rsrc_sizes[ridx];
-         rg->resource_flags[j] = rsrc_flags[ridx];
-         ridx++;
+   radv_ioaccel_rsrc_group_t *dst_groups = (radv_ioaccel_rsrc_group_t *)(sp + soff);
+   memcpy(dst_groups, scratch->rsrc_groups, num_groups * sizeof(radv_ioaccel_rsrc_group_t));
+   soff += num_groups * sizeof(radv_ioaccel_rsrc_group_t);
+
+   /* Mark IB BOs with flags=0x0 while preserving flags=0x09 on every other live parent BO */
+   uint32_t patched_ids[16];
+   uint32_t patched_cnt = 0;
+   for (uint32_t k = 0; k < ib_count; k++) {
+      uint32_t ib_rid = ibs[k].rsrc_id;
+      bool seen = false;
+      for (uint32_t p = 0; p < patched_cnt; p++) {
+         if (patched_ids[p] == ib_rid) {
+            seen = true;
+            break;
+         }
       }
-      rg->next_group = (g + 1u < num_groups) ? (uint16_t)(g + 1u) : 0xFFFFu;
-      rg->count = (uint16_t)cnt;
-      soff += sizeof(*rg);
+      if (seen)
+         continue;
+      if (patched_cnt < ARRAY_SIZE(patched_ids))
+         patched_ids[patched_cnt++] = ib_rid;
+      for (uint32_t idx = 0; idx < rsrc_count; idx++) {
+         if (scratch->rsrc_ids[idx] == ib_rid) {
+            dst_groups[idx / 6u].resource_flags[idx % 6u] = 0x0u;
+            break;
+         }
+      }
    }
+   pthread_mutex_unlock(&scratch->mtx);
 
    /* Optional Signal Event block */
    if (sig_ev_count > 0) {
@@ -802,15 +886,12 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       }
    }
 
-   struct submit_completion_payload *payload = calloc(1, sizeof(*payload));
+   struct radv_ioaccel_submit_payload *payload = radv_ioaccel_payload_acquire(ws);
    if (!payload) {
       radv_ioaccel_shmem_release(ws, kcmd_id, kcmd_va, kcmd_sz);
       radv_ioaccel_shmem_release(ws, seg_id, seg_va, seg_sz);
-      for (uint32_t i = 0; i < rsrc_count; i++) {
-         if (rsrc_refs[i])
-            CFRelease(rsrc_refs[i]);
-      }
-      pthread_mutex_unlock(&ctx->submit_scratch_mtx);
+      atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+      pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    payload->ctx = ctx;
@@ -822,21 +903,25 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    payload->seg_va = seg_va;
    payload->seg_sz = seg_sz;
    payload->signal_count = cpu_sig_count;
+   payload->signal_states = NULL;
+   payload->signal_gens = NULL;
    if (cpu_sig_count > 0) {
-      payload->signal_states = malloc(cpu_sig_count * sizeof(*payload->signal_states));
-      payload->signal_gens = malloc(cpu_sig_count * sizeof(*payload->signal_gens));
-      if (!payload->signal_states || !payload->signal_gens) {
-         free(payload->signal_states);
-         free(payload->signal_gens);
-         free(payload);
-         radv_ioaccel_shmem_release(ws, kcmd_id, kcmd_va, kcmd_sz);
-         radv_ioaccel_shmem_release(ws, seg_id, seg_va, seg_sz);
-         for (uint32_t i = 0; i < rsrc_count; i++) {
-            if (rsrc_refs[i])
-               CFRelease(rsrc_refs[i]);
+      if (cpu_sig_count <= RADV_IOACCEL_PAYLOAD_INLINE_SIGS) {
+         payload->signal_states = payload->inline_states;
+         payload->signal_gens = payload->inline_gens;
+      } else {
+         payload->signal_states = malloc(cpu_sig_count * sizeof(*payload->signal_states));
+         payload->signal_gens = malloc(cpu_sig_count * sizeof(*payload->signal_gens));
+         if (!payload->signal_states || !payload->signal_gens) {
+            free(payload->signal_states);
+            free(payload->signal_gens);
+            radv_ioaccel_payload_release(ws, payload);
+            radv_ioaccel_shmem_release(ws, kcmd_id, kcmd_va, kcmd_sz);
+            radv_ioaccel_shmem_release(ws, seg_id, seg_va, seg_sz);
+            atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+            pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
          }
-         pthread_mutex_unlock(&ctx->submit_scratch_mtx);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
       for (uint32_t i = 0; i < cpu_sig_count; i++)
          atomic_fetch_add(&cpu_sig_states[i]->refcount, 1);
@@ -844,19 +929,8 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       memcpy(payload->signal_gens, cpu_sig_gens, cpu_sig_count * sizeof(*payload->signal_gens));
    }
 
-   pthread_mutex_lock(&ws->global_inflight_mtx);
-   ws->global_inflight_count++;
-   pthread_mutex_unlock(&ws->global_inflight_mtx);
-
-   pthread_mutex_lock(&ctx->inflight_mtx);
-   ctx->inflight_count[ip]++;
-   pthread_mutex_unlock(&ctx->inflight_mtx);
-
-   radv_ioaccel_fence_block_t blk_sched = Block_copy(^(uint64_t t1, uint64_t t2, uint32_t st) {
-      (void)t1;
-      (void)t2;
-      (void)st;
-   });
+   atomic_fetch_add_explicit(&ws->global_inflight_count, 1, memory_order_seq_cst);
+   atomic_fetch_add_explicit(&ctx->inflight_count[ip], 1, memory_order_seq_cst);
 
    radv_ioaccel_fence_block_t blk_comp = Block_copy(^(uint64_t t1, uint64_t t2, uint32_t st) {
       (void)t1;
@@ -875,25 +949,28 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
          radv_ioaccel_sync_state_signal_gpu_complete(payload->signal_states[i], payload->signal_gens[i]);
          radv_ioaccel_sync_state_unref(payload->signal_states[i]);
       }
-      free(payload->signal_states);
-      free(payload->signal_gens);
+      if (payload->signal_states != payload->inline_states)
+         free(payload->signal_states);
+      if (payload->signal_gens != payload->inline_gens)
+         free(payload->signal_gens);
 
       radv_ioaccel_shmem_release(cws, payload->kcmd_id, payload->kcmd_va, payload->kcmd_sz);
       radv_ioaccel_shmem_release(cws, payload->seg_id, payload->seg_va, payload->seg_sz);
-      free(payload);
+      radv_ioaccel_payload_release(cws, payload);
 
-      pthread_mutex_lock(&c->inflight_mtx);
-      if (c->inflight_count[cip] > 0)
-         c->inflight_count[cip]--;
-      pthread_cond_broadcast(&c->inflight_cond);
-      pthread_mutex_unlock(&c->inflight_mtx);
+      atomic_fetch_sub_explicit(&c->inflight_count[cip], 1, memory_order_seq_cst);
+      if (atomic_load_explicit(&c->inflight_waiters[cip], memory_order_seq_cst) > 0) {
+         pthread_mutex_lock(&c->inflight_mtx[cip]);
+         pthread_cond_broadcast(&c->inflight_cond[cip]);
+         pthread_mutex_unlock(&c->inflight_mtx[cip]);
+      }
 
-      pthread_mutex_lock(&cws->global_inflight_mtx);
-      if (cws->global_inflight_count > 0)
-         cws->global_inflight_count--;
-      if (cws->global_inflight_count == 0)
+      uint64_t prev_g = atomic_fetch_sub_explicit(&cws->global_inflight_count, 1, memory_order_seq_cst);
+      if (prev_g == 1 && atomic_load_explicit(&cws->global_inflight_waiters, memory_order_seq_cst) > 0) {
+         pthread_mutex_lock(&cws->global_inflight_mtx);
          pthread_cond_broadcast(&cws->global_inflight_cond);
-      pthread_mutex_unlock(&cws->global_inflight_mtx);
+         pthread_mutex_unlock(&cws->global_inflight_mtx);
+      }
    });
 
    radv_ioaccel_submit_args_t sub;
@@ -902,18 +979,15 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    sub.count = 1;
    sub.cmds[0].kcmd_shmem_id = kcmd_id;
    sub.cmds[0].seglist_shmem_id = seg_id;
-   sub.cmds[0].notify_1 = (uint64_t)(uintptr_t)blk_sched;
+   sub.cmds[0].notify_1 = (uint64_t)(uintptr_t)kNoopSchedBlock;
    sub.cmds[0].notify_2 = (uint64_t)(uintptr_t)blk_comp;
 
    atomic_thread_fence(memory_order_seq_cst);
    uint64_t t_cq0 = perf ? cs_mono_ns() : 0;
    IOReturn kr = ws->api.cq_submit(ctx->cq[ip], &sub);
    uint64_t t_cq1 = perf ? cs_mono_ns() : 0;
-   for (uint32_t i = 0; i < rsrc_count; i++) {
-      if (rsrc_refs[i])
-         CFRelease(rsrc_refs[i]);
-   }
-   pthread_mutex_unlock(&ctx->submit_scratch_mtx);
+   atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+   pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
    for (uint32_t i = 0; i < cpu_sig_count; i++) {
       if (kr == kIOReturnSuccess)
          radv_ioaccel_sync_state_mark_pending(cpu_sig_states[i], cpu_sig_gens[i]);
@@ -925,28 +999,30 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    if (kr != kIOReturnSuccess) {
       fprintf(stderr, "radv-ioaccel: IOAccelCommandQueueSubmitCommandBuffers failed: 0x%x\n", kr);
       atomic_store_explicit(&ws->device_lost, true, memory_order_release);
-      Block_release(blk_sched);
       Block_release(blk_comp);
       radv_ioaccel_shmem_release(ws, kcmd_id, kcmd_va, kcmd_sz);
       radv_ioaccel_shmem_release(ws, seg_id, seg_va, seg_sz);
       for (uint32_t i = 0; i < payload->signal_count; i++)
          radv_ioaccel_sync_state_unref(payload->signal_states[i]);
-      free(payload->signal_states);
-      free(payload->signal_gens);
-      free(payload);
+      if (payload->signal_states != payload->inline_states)
+         free(payload->signal_states);
+      if (payload->signal_gens != payload->inline_gens)
+         free(payload->signal_gens);
+      radv_ioaccel_payload_release(ws, payload);
 
-      pthread_mutex_lock(&ctx->inflight_mtx);
-      if (ctx->inflight_count[ip] > 0)
-         ctx->inflight_count[ip]--;
-      pthread_cond_broadcast(&ctx->inflight_cond);
-      pthread_mutex_unlock(&ctx->inflight_mtx);
+      atomic_fetch_sub_explicit(&ctx->inflight_count[ip], 1, memory_order_seq_cst);
+      if (atomic_load_explicit(&ctx->inflight_waiters[ip], memory_order_seq_cst) > 0) {
+         pthread_mutex_lock(&ctx->inflight_mtx[ip]);
+         pthread_cond_broadcast(&ctx->inflight_cond[ip]);
+         pthread_mutex_unlock(&ctx->inflight_mtx[ip]);
+      }
 
-      pthread_mutex_lock(&ws->global_inflight_mtx);
-      if (ws->global_inflight_count > 0)
-         ws->global_inflight_count--;
-      if (ws->global_inflight_count == 0)
+      uint64_t prev_g = atomic_fetch_sub_explicit(&ws->global_inflight_count, 1, memory_order_seq_cst);
+      if (prev_g == 1 && atomic_load_explicit(&ws->global_inflight_waiters, memory_order_seq_cst) > 0) {
+         pthread_mutex_lock(&ws->global_inflight_mtx);
          pthread_cond_broadcast(&ws->global_inflight_cond);
-      pthread_mutex_unlock(&ws->global_inflight_mtx);
+         pthread_mutex_unlock(&ws->global_inflight_mtx);
+      }
       return VK_ERROR_DEVICE_LOST;
    }
 
@@ -963,16 +1039,20 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    if (atomic_load_explicit(&ws->device_lost, memory_order_acquire))
       return VK_ERROR_DEVICE_LOST;
    enum amd_ip_type ip = submit->ip_type;
-   if (ip >= AMD_NUM_IP_TYPES || !ctx->cq[ip])
+   if (ip != AMD_IP_GFX && ip != AMD_IP_COMPUTE && ip != AMD_IP_SDMA)
       ip = AMD_IP_GFX;
+   if (!radv_ioaccel_ctx_ensure_cq(ctx, ip))
+      return VK_ERROR_INITIALIZATION_FAILED;
 
    /* Collect IBs: initial preambles -> main CS array -> postambles */
-   struct submit_ib_desc *ibs = NULL;
-   unsigned num_ibs = 0, cap_ibs = 0;
-   if (!append_cs_list(submit->initial_preamble_cs, submit->initial_preamble_count, &ibs, &num_ibs, &cap_ibs) ||
-       !append_cs_list(submit->cs_array, submit->cs_count, &ibs, &num_ibs, &cap_ibs) ||
-       !append_cs_list(submit->postamble_cs, submit->postamble_count, &ibs, &num_ibs, &cap_ibs)) {
-      free(ibs);
+   struct submit_ib_desc ibs_stack[RADV_IOACCEL_INLINE_IBS];
+   struct submit_ib_desc *ibs = ibs_stack;
+   unsigned num_ibs = 0, cap_ibs = RADV_IOACCEL_INLINE_IBS;
+   if (!append_cs_list(submit->initial_preamble_cs, submit->initial_preamble_count, &ibs, ibs_stack, &num_ibs, &cap_ibs) ||
+       !append_cs_list(submit->cs_array, submit->cs_count, &ibs, ibs_stack, &num_ibs, &cap_ibs) ||
+       !append_cs_list(submit->postamble_cs, submit->postamble_count, &ibs, ibs_stack, &num_ibs, &cap_ibs)) {
+      if (ibs != ibs_stack)
+         free(ibs);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -986,7 +1066,8 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    struct submit_ib_desc nop_ib_desc;
    if (num_ibs == 0) {
       if (wait_count == 0 && signal_count == 0) {
-         free(ibs);
+         if (ibs != ibs_stack)
+            free(ibs);
          if (!ws->base.ctx_wait_idle(_ctx, ip, submit->queue_index))
             return VK_ERROR_DEVICE_LOST;
          return VK_SUCCESS;
@@ -994,7 +1075,8 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
 
       struct radv_ioaccel_bo *nop_bo = (ip == AMD_IP_SDMA) ? ws->nop_ib_sdma : ws->nop_ib_gfx;
       if (nop_bo) {
-         free(ibs);
+         if (ibs != ibs_stack)
+            free(ibs);
          nop_ib_desc.channel_idx = ip_to_ioaccel_channel(ip);
          nop_ib_desc.va = nop_bo->base.va;
          nop_ib_desc.cdw = 16u;
@@ -1004,12 +1086,14 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
          cap_ibs = 1;
          is_nop_sync = true;
       } else {
-         free(ibs);
+         if (ibs != ibs_stack)
+            free(ibs);
          for (uint32_t i = 0; i < wait_count; i++) {
             struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(waits[i].sync);
             if (st) {
                uint64_t deadline_ns = cs_mono_ns() + RADV_IOACCEL_WAIT_TIMEOUT_NS;
                pthread_mutex_lock(&st->mtx);
+               atomic_fetch_add_explicit(&st->waiters, 1, memory_order_relaxed);
                if (st->is_timeline) {
                   uint64_t wv = waits[i].wait_value;
                   while (wv > 0 && st->value < wv) {
@@ -1041,6 +1125,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
                         break;
                   }
                }
+               atomic_fetch_sub_explicit(&st->waiters, 1, memory_order_relaxed);
                pthread_mutex_unlock(&st->mtx);
                radv_ioaccel_sync_state_unref(st);
             }
@@ -1059,18 +1144,22 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    }
 
    /* Prepare GPU Wait Events for unsignaled waits that have a live pending GPU MTLEvent */
-   radv_ioaccel_mtlevent_t *wait_evs = NULL;
-   uint64_t *wait_vals = NULL;
+   radv_ioaccel_mtlevent_t wait_evs_stack[RADV_IOACCEL_INLINE_SYNCS];
+   uint64_t wait_vals_stack[RADV_IOACCEL_INLINE_SYNCS];
+   radv_ioaccel_mtlevent_t *wait_evs = wait_evs_stack;
+   uint64_t *wait_vals = wait_vals_stack;
    uint32_t wait_ev_count = 0;
    if (wait_count > 0) {
-      wait_evs = calloc(wait_count, sizeof(*wait_evs));
-      wait_vals = calloc(wait_count, sizeof(*wait_vals));
-      if (!wait_evs || !wait_vals) {
-         free(wait_evs);
-         free(wait_vals);
-         if (!is_nop_sync)
-            free(ibs);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (wait_count > RADV_IOACCEL_INLINE_SYNCS) {
+         wait_evs = calloc(wait_count, sizeof(*wait_evs));
+         wait_vals = calloc(wait_count, sizeof(*wait_vals));
+         if (!wait_evs || !wait_vals) {
+            free(wait_evs);
+            free(wait_vals);
+            if (!is_nop_sync && ibs != ibs_stack)
+               free(ibs);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
       }
       for (uint32_t i = 0; i < wait_count; i++) {
          struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(waits[i].sync);
@@ -1106,28 +1195,34 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    }
 
    /* Prepare GPU Signal Events + generation/timeline-tagged CPU completion state refs */
-   radv_ioaccel_mtlevent_t *sig_evs = NULL;
-   uint64_t *sig_vals = NULL;
+   radv_ioaccel_mtlevent_t sig_evs_stack[RADV_IOACCEL_INLINE_SYNCS];
+   uint64_t sig_vals_stack[RADV_IOACCEL_INLINE_SYNCS];
+   struct radv_ioaccel_sync_state *cpu_sig_states_stack[RADV_IOACCEL_INLINE_SYNCS];
+   uint64_t cpu_sig_gens_stack[RADV_IOACCEL_INLINE_SYNCS];
+   radv_ioaccel_mtlevent_t *sig_evs = sig_evs_stack;
+   uint64_t *sig_vals = sig_vals_stack;
    uint32_t sig_ev_count = 0;
-   struct radv_ioaccel_sync_state **cpu_sig_states = NULL;
-   uint64_t *cpu_sig_gens = NULL;
+   struct radv_ioaccel_sync_state **cpu_sig_states = cpu_sig_states_stack;
+   uint64_t *cpu_sig_gens = cpu_sig_gens_stack;
    uint32_t cpu_sig_count = 0;
 
    if (signal_count > 0) {
-      sig_evs = calloc(signal_count, sizeof(*sig_evs));
-      sig_vals = calloc(signal_count, sizeof(*sig_vals));
-      cpu_sig_states = calloc(signal_count, sizeof(*cpu_sig_states));
-      cpu_sig_gens = calloc(signal_count, sizeof(*cpu_sig_gens));
-      if (!sig_evs || !sig_vals || !cpu_sig_states || !cpu_sig_gens) {
-         free(wait_evs);
-         free(wait_vals);
-         free(sig_evs);
-         free(sig_vals);
-         free(cpu_sig_states);
-         free(cpu_sig_gens);
-         if (!is_nop_sync)
-            free(ibs);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (signal_count > RADV_IOACCEL_INLINE_SYNCS) {
+         sig_evs = calloc(signal_count, sizeof(*sig_evs));
+         sig_vals = calloc(signal_count, sizeof(*sig_vals));
+         cpu_sig_states = calloc(signal_count, sizeof(*cpu_sig_states));
+         cpu_sig_gens = calloc(signal_count, sizeof(*cpu_sig_gens));
+         if (!sig_evs || !sig_vals || !cpu_sig_states || !cpu_sig_gens) {
+            if (wait_evs != wait_evs_stack) free(wait_evs);
+            if (wait_vals != wait_vals_stack) free(wait_vals);
+            free(sig_evs);
+            free(sig_vals);
+            free(cpu_sig_states);
+            free(cpu_sig_gens);
+            if (!is_nop_sync && ibs != ibs_stack)
+               free(ibs);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
       }
       for (uint32_t i = 0; i < signal_count; i++) {
          struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(signals[i].sync);
@@ -1155,6 +1250,8 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             target_tag = st->gen;
             st->signaled = false;
             st->ev_pending = false;
+            atomic_store_explicit(&st->fast_signaled, false, memory_order_release);
+            atomic_store_explicit(&st->fast_pending, false, memory_order_release);
             if (st->has_ev) {
                st->ev_val++;
                sig_evs[sig_ev_count] = st->ev;
@@ -1175,12 +1272,12 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    if (is_nop_sync && wait_ev_count == 0 && sig_ev_count == 0 && cpu_sig_count == 0) {
       if (cs_perf_enabled())
          cs_perf_record(0, 0, 0, 0, 0, 0, true, true);
-      free(wait_evs);
-      free(wait_vals);
-      free(sig_evs);
-      free(sig_vals);
-      free(cpu_sig_states);
-      free(cpu_sig_gens);
+      if (wait_evs != wait_evs_stack) free(wait_evs);
+      if (wait_vals != wait_vals_stack) free(wait_vals);
+      if (sig_evs != sig_evs_stack) free(sig_evs);
+      if (sig_vals != sig_vals_stack) free(sig_vals);
+      if (cpu_sig_states != cpu_sig_states_stack) free(cpu_sig_states);
+      if (cpu_sig_gens != cpu_sig_gens_stack) free(cpu_sig_gens);
       return VK_SUCCESS;
    }
 
@@ -1192,18 +1289,25 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    if (!is_nop_sync && ip == AMD_IP_GFX && num_ibs > 0 && ws->gfx_restore_ib &&
        ibs[num_ibs - 1].channel_idx == RADV_IOACCEL_CHANNEL_GFX) {
       if (num_ibs == cap_ibs) {
-         unsigned nc = MAX2(8u, cap_ibs * 2u);
-         struct submit_ib_desc *n_ibs = realloc(ibs, nc * sizeof(*ibs));
+         unsigned nc = MAX2(RADV_IOACCEL_INLINE_IBS * 2u, cap_ibs * 2u);
+         struct submit_ib_desc *n_ibs;
+         if (ibs == ibs_stack) {
+            n_ibs = malloc(nc * sizeof(*ibs));
+            if (n_ibs)
+               memcpy(n_ibs, ibs_stack, num_ibs * sizeof(*ibs));
+         } else {
+            n_ibs = realloc(ibs, nc * sizeof(*ibs));
+         }
          if (!n_ibs) {
             for (uint32_t i = 0; i < cpu_sig_count; i++)
                radv_ioaccel_sync_state_unref(cpu_sig_states[i]);
-            free(wait_evs);
-            free(wait_vals);
-            free(sig_evs);
-            free(sig_vals);
-            free(cpu_sig_states);
-            free(cpu_sig_gens);
-            free(ibs);
+            if (wait_evs != wait_evs_stack) free(wait_evs);
+            if (wait_vals != wait_vals_stack) free(wait_vals);
+            if (sig_evs != sig_evs_stack) free(sig_evs);
+            if (sig_vals != sig_vals_stack) free(sig_vals);
+            if (cpu_sig_states != cpu_sig_states_stack) free(cpu_sig_states);
+            if (cpu_sig_gens != cpu_sig_gens_stack) free(cpu_sig_gens);
+            if (ibs != ibs_stack) free(ibs);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
          }
          ibs = n_ibs;
@@ -1242,13 +1346,13 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
    for (uint32_t i = 0; i < cpu_sig_count; i++)
       radv_ioaccel_sync_state_unref(cpu_sig_states[i]);
 
-   free(wait_evs);
-   free(wait_vals);
-   free(sig_evs);
-   free(sig_vals);
-   free(cpu_sig_states);
-   free(cpu_sig_gens);
-   if (!is_nop_sync)
+   if (wait_evs != wait_evs_stack) free(wait_evs);
+   if (wait_vals != wait_vals_stack) free(wait_vals);
+   if (sig_evs != sig_evs_stack) free(sig_evs);
+   if (sig_vals != sig_vals_stack) free(sig_vals);
+   if (cpu_sig_states != cpu_sig_states_stack) free(cpu_sig_states);
+   if (cpu_sig_gens != cpu_sig_gens_stack) free(cpu_sig_gens);
+   if (!is_nop_sync && ibs != ibs_stack)
       free(ibs);
    return res;
 }
