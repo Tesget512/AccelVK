@@ -216,6 +216,19 @@ enum radv_ioaccel_vma_heap_id {
 #define RADV_IOACCEL_SLAB_MAX_ALIGN  (256u * 1024u)       /* up to 256 KiB alignment */
 #define RADV_IOACCEL_SLAB_MAX_CACHED 2u                   /* keep up to 2 empty slabs per pool */
 
+#define RADV_IOACCEL_BO_CACHE_MAX_SIZE    (4u * 1024u * 1024u)        /* cache transient BOs (256 KiB, 4 MiB] */
+#define RADV_IOACCEL_BO_CACHE_NUM_SIZES   4u                          /* 512 KiB, 1 MiB, 2 MiB, 4 MiB */
+#define RADV_IOACCEL_BO_CACHE_MAX_BYTES   (96ULL * 1024ULL * 1024ULL) /* 96 MiB total cache cap */
+#define RADV_IOACCEL_BO_CACHE_MAX_COUNT   32u                         /* bound idle BO count in ResourceGroup */
+
+enum radv_ioaccel_bo_cache_class {
+   RADV_IOACCEL_BO_CACHE_NONE = 0,
+   RADV_IOACCEL_BO_CACHE_VRAM = 1,
+   RADV_IOACCEL_BO_CACHE_GTT_WC = 2,
+   RADV_IOACCEL_BO_CACHE_GTT_WB = 3,
+   RADV_IOACCEL_BO_CACHE_NUM_CLASSES = 3,
+};
+
 enum radv_ioaccel_slab_pool_id {
    RADV_IOACCEL_SLAB_CS_IB = 0,    /* GTT WB 64-bit, CS IBs only (flags=0x0 in ResourceGroup) */
    RADV_IOACCEL_SLAB_GTT_WB = 1,   /* GTT WB 64-bit, general data */
@@ -237,12 +250,18 @@ struct radv_ioaccel_bo {
    uint64_t alloc_size;
    bool is_vram;
    bool is_vram_vis;
+   bool used_wc;
+   uint8_t cache_class;
+   uint8_t cache_bucket;
+   bool in_bo_cache;
    uint8_t vma_heap_id;
    uint64_t vma_addr;
    uint64_t vma_size;
    struct radv_ioaccel_slab *parent_slab; /* non-NULL for slab sub-allocations */
    uint64_t slab_sub_size;
    struct list_head global_link;
+   struct list_head cache_bucket_link;
+   struct list_head cache_lru_link;
 };
 
 struct radv_ioaccel_slab {
@@ -332,9 +351,18 @@ struct radv_ioaccel_winsys {
    uint32_t slab_empty_count[RADV_IOACCEL_SLAB_NUM_POOLS];
    uint32_t slab_pool_count[RADV_IOACCEL_SLAB_NUM_POOLS];
 
+   /* Power-of-two reuse bucket cache for transient (256 KiB, 4 MiB] BOs */
+   pthread_mutex_t bo_cache_mtx;
+   struct list_head bo_cache_buckets[RADV_IOACCEL_BO_CACHE_NUM_CLASSES][RADV_IOACCEL_BO_CACHE_NUM_SIZES];
+   struct list_head bo_cache_lru;
+   uint64_t bo_cache_bytes;
+   uint32_t bo_cache_count;
+
    atomic_uint_fast64_t allocated_vram;
    atomic_uint_fast64_t allocated_vram_vis;
    atomic_uint_fast64_t allocated_gtt;
+   atomic_uint_fast64_t cached_vram;
+   atomic_uint_fast64_t cached_gtt;
 
    atomic_bool device_lost;
 

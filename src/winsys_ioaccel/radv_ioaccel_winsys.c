@@ -425,6 +425,8 @@ struct radv_ioaccel_gpu_budget_cache {
    atomic_uint_fast64_t proc_vram;
    atomic_uint_fast64_t proc_vram_vis;
    atomic_uint_fast64_t proc_gtt;
+   atomic_uint_fast64_t proc_cached_vram;
+   atomic_uint_fast64_t proc_cached_gtt;
    atomic_uint_fast64_t cached_ns;
    atomic_uint_fast64_t sys_vram_used;
    atomic_uint_fast64_t sys_gart_used;
@@ -499,9 +501,11 @@ radv_ioaccel_winsys_query_heap_info(uint32_t gpu_index, struct radeon_winsys_hea
                CFRelease(prop);
             }
          }
-         uint64_t spv = atomic_load_explicit(&c->proc_vram, memory_order_relaxed);
+         uint64_t spv = atomic_load_explicit(&c->proc_vram, memory_order_relaxed) +
+                        atomic_load_explicit(&c->proc_cached_vram, memory_order_relaxed);
          uint64_t spg = atomic_load_explicit(&c->proc_gtt, memory_order_relaxed) +
-                        atomic_load_explicit(&c->proc_vram_vis, memory_order_relaxed);
+                        atomic_load_explicit(&c->proc_vram_vis, memory_order_relaxed) +
+                        atomic_load_explicit(&c->proc_cached_gtt, memory_order_relaxed);
          atomic_store_explicit(&c->sys_vram_used, sys_vram, memory_order_relaxed);
          atomic_store_explicit(&c->sys_gart_used, sys_gart, memory_order_relaxed);
          atomic_store_explicit(&c->snap_proc_vram, spv, memory_order_relaxed);
@@ -514,16 +518,23 @@ radv_ioaccel_winsys_query_heap_info(uint32_t gpu_index, struct radeon_winsys_hea
    uint64_t pv = atomic_load_explicit(&c->proc_vram, memory_order_relaxed);
    uint64_t pvv = atomic_load_explicit(&c->proc_vram_vis, memory_order_relaxed);
    uint64_t pg = atomic_load_explicit(&c->proc_gtt, memory_order_relaxed);
+   uint64_t pcv = atomic_load_explicit(&c->proc_cached_vram, memory_order_relaxed);
+   uint64_t pcg = atomic_load_explicit(&c->proc_cached_gtt, memory_order_relaxed);
    uint64_t sv = atomic_load_explicit(&c->sys_vram_used, memory_order_relaxed);
    uint64_t sg = atomic_load_explicit(&c->sys_gart_used, memory_order_relaxed);
    uint64_t spv = atomic_load_explicit(&c->snap_proc_vram, memory_order_relaxed);
    uint64_t spg = atomic_load_explicit(&c->snap_proc_gtt_total, memory_order_relaxed);
 
-   int64_t vram_est = (int64_t)sv + ((int64_t)pv - (int64_t)spv);
+   /* Subtract our own immediately-evictable idle BO reuse cache from kernel in-use totals
+    * so idle cached BOs neither inflate heapUsage nor artificially shrink heapBudget.
+    */
+   int64_t vram_kernel_est = (int64_t)sv + ((int64_t)(pv + pcv) - (int64_t)spv);
+   int64_t vram_est = vram_kernel_est - (int64_t)pcv;
    uint64_t vram_usage = (vram_est > 0) ? (uint64_t)vram_est : pv;
-   uint64_t pg_total = pg + pvv;
-   int64_t gtt_est = (int64_t)sg + ((int64_t)pg_total - (int64_t)spg);
-   uint64_t gtt_usage = (gtt_est > 0) ? (uint64_t)gtt_est : pg_total;
+   uint64_t pg_kernel_total = pg + pvv + pcg;
+   int64_t gtt_kernel_est = (int64_t)sg + ((int64_t)pg_kernel_total - (int64_t)spg);
+   int64_t gtt_est = gtt_kernel_est - (int64_t)pcg;
+   uint64_t gtt_usage = (gtt_est > 0) ? (uint64_t)gtt_est : (pg + pvv);
 
    heap_info->allocated_vram = pv;
    heap_info->vram_usage = MAX2(vram_usage, pv);
@@ -938,6 +949,39 @@ radv_ioaccel_mtlevent_destroy(struct radv_ioaccel_winsys *ws, const radv_ioaccel
 
 /* Buffer management */
 
+static void radv_ioaccel_bo_cache_purge(struct radv_ioaccel_winsys *ws);
+
+static inline bool
+bo_cache_classify(uint64_t alloc_size, uint64_t align_req, uint64_t address,
+                  bool is_vram, bool is_vram_vis, bool is_32bit, bool use_wc,
+                  enum radeon_bo_flag flags,
+                  uint8_t *out_class, uint8_t *out_bucket, uint64_t *out_bucket_size)
+{
+   if (address != 0 || is_32bit || is_vram_vis)
+      return false;
+   if (flags & (RADEON_FLAG_REPLAYABLE | RADEON_FLAG_IMPLICIT_SYNC))
+      return false;
+   if (alloc_size <= RADV_IOACCEL_SLAB_MAX_ALLOC || alloc_size > RADV_IOACCEL_BO_CACHE_MAX_SIZE)
+      return false;
+   if (align_req > RADV_IOACCEL_SLAB_MAX_ALIGN)
+      return false;
+
+   uint8_t b = 0;
+   uint64_t bsz = 512ULL * 1024ULL;
+   while (bsz < alloc_size && b + 1u < RADV_IOACCEL_BO_CACHE_NUM_SIZES) {
+      bsz <<= 1;
+      b++;
+   }
+   if (bsz < alloc_size)
+      return false;
+
+   *out_class = is_vram ? RADV_IOACCEL_BO_CACHE_VRAM
+                        : (use_wc ? RADV_IOACCEL_BO_CACHE_GTT_WC : RADV_IOACCEL_BO_CACHE_GTT_WB);
+   *out_bucket = b;
+   *out_bucket_size = bsz;
+   return true;
+}
+
 static void
 vma_heap_free_locked(struct radv_ioaccel_winsys *ws, uint8_t heap_id, uint64_t addr, uint64_t size)
 {
@@ -1026,6 +1070,11 @@ radv_ioaccel_buffer_create_raw(struct radv_ioaccel_winsys *ws, uint64_t size, un
       a.cache_mode = 0x00u;
       ref = ws->api.res_create(ws->shared, &a, sizeof(a));
    }
+   if (!ref && ws->bo_cache_count > 0) {
+      /* Purge idle BO reuse cache on memory pressure and retry before failing */
+      radv_ioaccel_bo_cache_purge(ws);
+      ref = ws->api.res_create(ws->shared, &a, sizeof(a));
+   }
    if (!ref && va_hint != 0 && address == 0) {
       /* Fallback without explicit VA hint if hint collided or was rejected */
       if (vma_heap_id != RADV_IOACCEL_VMA_NONE) {
@@ -1110,6 +1159,7 @@ radv_ioaccel_buffer_create_raw(struct radv_ioaccel_winsys *ws, uint64_t size, un
    bo->alloc_size = alloc_size;
    bo->is_vram = is_vram;
    bo->is_vram_vis = is_vram_vis;
+   bo->used_wc = (a.cache_mode == 0x400u);
    bo->vma_heap_id = vma_heap_id;
    bo->vma_addr = (vma_heap_id != RADV_IOACCEL_VMA_NONE) ? va_hint : 0;
    bo->vma_size = (vma_heap_id != RADV_IOACCEL_VMA_NONE) ? vma_size : 0;
@@ -1154,7 +1204,15 @@ radv_ioaccel_buffer_destroy_raw(struct radv_ioaccel_winsys *ws, struct radv_ioac
    }
 
    struct radv_ioaccel_gpu_budget_cache *bc = budget_cache_for_gpu(ws->gpu_index);
-   if (bo->is_vram) {
+   if (bo->in_bo_cache) {
+      if (bo->is_vram) {
+         atomic_fetch_sub(&ws->cached_vram, bo->alloc_size);
+         atomic_fetch_sub(&bc->proc_cached_vram, bo->alloc_size);
+      } else {
+         atomic_fetch_sub(&ws->cached_gtt, bo->alloc_size);
+         atomic_fetch_sub(&bc->proc_cached_gtt, bo->alloc_size);
+      }
+   } else if (bo->is_vram) {
       atomic_fetch_sub(&ws->allocated_vram, bo->alloc_size);
       atomic_fetch_sub(&bc->proc_vram, bo->alloc_size);
    } else if (bo->is_vram_vis) {
@@ -1174,6 +1232,28 @@ radv_ioaccel_buffer_destroy_raw(struct radv_ioaccel_winsys *ws, struct radv_ioac
    if (bo->ref)
       CFRelease(bo->ref);
    free(bo);
+}
+
+static void
+radv_ioaccel_bo_cache_purge(struct radv_ioaccel_winsys *ws)
+{
+   struct list_head to_free;
+   list_inithead(&to_free);
+
+   pthread_mutex_lock(&ws->bo_cache_mtx);
+   list_for_each_entry_safe(struct radv_ioaccel_bo, bo, &ws->bo_cache_lru, cache_lru_link) {
+      list_del(&bo->cache_bucket_link);
+      list_del(&bo->cache_lru_link);
+      list_addtail(&bo->cache_lru_link, &to_free);
+   }
+   ws->bo_cache_bytes = 0;
+   ws->bo_cache_count = 0;
+   pthread_mutex_unlock(&ws->bo_cache_mtx);
+
+   list_for_each_entry_safe(struct radv_ioaccel_bo, bo, &to_free, cache_lru_link) {
+      list_del(&bo->cache_lru_link);
+      radv_ioaccel_buffer_destroy_raw(ws, bo);
+   }
 }
 
 static VkResult
@@ -1346,6 +1426,59 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
          *out_bo = &sub->base;
          return VK_SUCCESS;
       }
+   }
+
+   /* Power-of-two reuse bucket cache for transient (256 KiB, 4 MiB] BOs */
+   uint8_t cache_cls = RADV_IOACCEL_BO_CACHE_NONE;
+   uint8_t cache_bucket = 0;
+   uint64_t bucket_size = 0;
+   if (!can_suballoc &&
+       bo_cache_classify(alloc_size, sub_align, address, is_vram, is_vram_vis, is_32bit, use_wc, flags,
+                         &cache_cls, &cache_bucket, &bucket_size)) {
+      struct radv_ioaccel_bo *hit = NULL;
+      pthread_mutex_lock(&ws->bo_cache_mtx);
+      struct list_head *bhead = &ws->bo_cache_buckets[cache_cls - 1u][cache_bucket];
+      if (!list_is_empty(bhead)) {
+         hit = list_first_entry(bhead, struct radv_ioaccel_bo, cache_bucket_link);
+         list_del(&hit->cache_bucket_link);
+         list_del(&hit->cache_lru_link);
+         hit->in_bo_cache = false;
+         ws->bo_cache_bytes -= hit->alloc_size;
+         ws->bo_cache_count--;
+      }
+      pthread_mutex_unlock(&ws->bo_cache_mtx);
+
+      if (hit) {
+         struct radv_ioaccel_gpu_budget_cache *bc = budget_cache_for_gpu(ws->gpu_index);
+         if (hit->is_vram) {
+            atomic_fetch_sub(&ws->cached_vram, hit->alloc_size);
+            atomic_fetch_sub(&bc->proc_cached_vram, hit->alloc_size);
+            atomic_fetch_add(&ws->allocated_vram, hit->alloc_size);
+            atomic_fetch_add(&bc->proc_vram, hit->alloc_size);
+         } else {
+            atomic_fetch_sub(&ws->cached_gtt, hit->alloc_size);
+            atomic_fetch_sub(&bc->proc_cached_gtt, hit->alloc_size);
+            atomic_fetch_add(&ws->allocated_gtt, hit->alloc_size);
+            atomic_fetch_add(&bc->proc_gtt, hit->alloc_size);
+         }
+         hit->base.size = size;
+         *out_bo = &hit->base;
+         return VK_SUCCESS;
+      }
+
+      struct radv_ioaccel_bo *raw_bo = NULL;
+      VkResult res = radv_ioaccel_buffer_create_raw(ws, bucket_size,
+                                                    MAX2(alignment, RADV_IOACCEL_SLAB_MAX_ALIGN),
+                                                    domain, flags, 0, &raw_bo);
+      if (res != VK_SUCCESS)
+         return res;
+      raw_bo->base.size = size;
+      if (cache_cls != RADV_IOACCEL_BO_CACHE_GTT_WC || raw_bo->used_wc) {
+         raw_bo->cache_class = cache_cls;
+         raw_bo->cache_bucket = cache_bucket;
+      }
+      *out_bo = &raw_bo->base;
+      return VK_SUCCESS;
    }
 
    struct radv_ioaccel_bo *raw_bo = NULL;
@@ -1562,6 +1695,50 @@ radv_ioaccel_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *
          util_vma_heap_finish(&slab_to_free->sub_heap);
          radv_ioaccel_buffer_destroy_raw(ws, slab_to_free->parent_bo);
          free(slab_to_free);
+      }
+      return;
+   }
+
+   if (bo->cache_class != RADV_IOACCEL_BO_CACHE_NONE &&
+       !atomic_load_explicit(&ws->device_lost, memory_order_relaxed)) {
+      struct radv_ioaccel_gpu_budget_cache *bc = budget_cache_for_gpu(ws->gpu_index);
+      if (bo->is_vram) {
+         atomic_fetch_sub(&ws->allocated_vram, bo->alloc_size);
+         atomic_fetch_sub(&bc->proc_vram, bo->alloc_size);
+         atomic_fetch_add(&ws->cached_vram, bo->alloc_size);
+         atomic_fetch_add(&bc->proc_cached_vram, bo->alloc_size);
+      } else {
+         atomic_fetch_sub(&ws->allocated_gtt, bo->alloc_size);
+         atomic_fetch_sub(&bc->proc_gtt, bo->alloc_size);
+         atomic_fetch_add(&ws->cached_gtt, bo->alloc_size);
+         atomic_fetch_add(&bc->proc_cached_gtt, bo->alloc_size);
+      }
+
+      struct list_head evict_list;
+      list_inithead(&evict_list);
+
+      pthread_mutex_lock(&ws->bo_cache_mtx);
+      bo->in_bo_cache = true;
+      list_add(&bo->cache_bucket_link, &ws->bo_cache_buckets[bo->cache_class - 1u][bo->cache_bucket]);
+      list_add(&bo->cache_lru_link, &ws->bo_cache_lru);
+      ws->bo_cache_bytes += bo->alloc_size;
+      ws->bo_cache_count++;
+
+      while ((ws->bo_cache_bytes > RADV_IOACCEL_BO_CACHE_MAX_BYTES ||
+              ws->bo_cache_count > RADV_IOACCEL_BO_CACHE_MAX_COUNT) &&
+             !list_is_empty(&ws->bo_cache_lru)) {
+         struct radv_ioaccel_bo *victim = list_last_entry(&ws->bo_cache_lru, struct radv_ioaccel_bo, cache_lru_link);
+         list_del(&victim->cache_bucket_link);
+         list_del(&victim->cache_lru_link);
+         ws->bo_cache_bytes -= victim->alloc_size;
+         ws->bo_cache_count--;
+         list_addtail(&victim->cache_lru_link, &evict_list);
+      }
+      pthread_mutex_unlock(&ws->bo_cache_mtx);
+
+      list_for_each_entry_safe(struct radv_ioaccel_bo, victim, &evict_list, cache_lru_link) {
+         list_del(&victim->cache_lru_link);
+         radv_ioaccel_buffer_destroy_raw(ws, victim);
       }
       return;
    }
@@ -1974,6 +2151,7 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
 
    radv_ioaccel_bo_wait_for_idle(_ws, NULL);
    radv_ioaccel_cs_fini_restore_ib(ws);
+   radv_ioaccel_bo_cache_purge(ws);
 
    for (unsigned p = 0; p < RADV_IOACCEL_SLAB_NUM_POOLS; p++) {
       list_for_each_entry_safe(struct radv_ioaccel_slab, slab, &ws->slab_pools[p], link) {
@@ -2011,6 +2189,7 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
    pthread_mutex_destroy(&ws->shmem_pool_mtx);
    pthread_cond_destroy(&ws->global_inflight_cond);
    pthread_mutex_destroy(&ws->global_inflight_mtx);
+   pthread_mutex_destroy(&ws->bo_cache_mtx);
    pthread_mutex_destroy(&ws->slab_mtx);
    util_vma_heap_finish(&ws->va_heap_64bit);
    util_vma_heap_finish(&ws->va_heap_32bit);
@@ -2035,6 +2214,8 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    atomic_init(&ws->allocated_vram, 0);
    atomic_init(&ws->allocated_vram_vis, 0);
    atomic_init(&ws->allocated_gtt, 0);
+   atomic_init(&ws->cached_vram, 0);
+   atomic_init(&ws->cached_gtt, 0);
    atomic_init(&ws->device_lost, false);
    pthread_mutex_init(&ws->bo_list_mtx, NULL);
    list_inithead(&ws->bo_list);
@@ -2045,6 +2226,12 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    pthread_mutex_init(&ws->slab_mtx, NULL);
    for (unsigned p = 0; p < RADV_IOACCEL_SLAB_NUM_POOLS; p++)
       list_inithead(&ws->slab_pools[p]);
+   pthread_mutex_init(&ws->bo_cache_mtx, NULL);
+   list_inithead(&ws->bo_cache_lru);
+   for (unsigned c = 0; c < RADV_IOACCEL_BO_CACHE_NUM_CLASSES; c++) {
+      for (unsigned b = 0; b < RADV_IOACCEL_BO_CACHE_NUM_SIZES; b++)
+         list_inithead(&ws->bo_cache_buckets[c][b]);
+   }
    pthread_mutex_init(&ws->va_mtx, NULL);
 
    /* Derive 32-bit and 64-bit VMA apertures dynamically from probed info->address32_hi
