@@ -271,6 +271,8 @@ typedef struct __attribute__((packed)) {
 
 > **总体判断**：由于内核不拦截 PM4 且直接暴露 64 位固定 GPU VA，**`winsys/ioaccel` 的复杂度比“从零写驱动”低一个数量级**，与 Linux `winsys/amdgpu` 高度同构；真正的长期难点集中在 Gate 4 的 `IOSurface` WSI 纹理平铺协商与 Sparse/VA 管理。
 
+> **Sparse / Tiled Resources 终审结论（交叉索引）**：后续针对 `IOAcceleratorFamily2.kext` / `AMDRadeonX6000.kext` 页表与 VA 映射机制的专项实证审计已归档至 [SPARSE_RESIDENCY_FEASIBILITY_REPORT.md](SPARSE_RESIDENCY_FEASIBILITY_REPORT.md)，明确定论 **`info->has_sparse = false` 为 macOS 内核硬边界**（用户态免 Kext 路径无法实现 `VK_QUEUE_SPARSE_BINDING_BIT` / Tiled Resources，严禁伪造开启）。
+
 ---
 
 ## 4. 路线 2 深度取证：用户态 Patch / 扩展 `AMDRadeonX6000MTLDriver` & `MTLCompilerService` 实用性审计

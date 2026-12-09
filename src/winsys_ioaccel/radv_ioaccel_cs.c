@@ -1444,8 +1444,10 @@ emit_restore_common_gfx10(uint32_t *buf, uint32_t *cdw, bool is_gfx10_3)
    emit_restore_ctx1(buf, cdw, R_028000_DB_RENDER_CONTROL, 0x00000000u);
    emit_restore_ctx2(buf, cdw, R_028020_DB_DEPTH_BOUNDS_MIN, 0x00000000u, 0x3F800000u); /* 0.0f, 1.0f */
    emit_restore_ctx1(buf, cdw, R_028038_DB_DFSM_CONTROL, 0x00000002u); /* PUNCHOUT_MODE(FORCE_OFF) */
-   if (is_gfx10_3)
+   if (is_gfx10_3) {
       emit_restore_ctx1(buf, cdw, R_028064_DB_VRS_OVERRIDE_CNTL, 0x00000000u);
+      emit_restore_ctx1(buf, cdw, R_028848_PA_CL_VRS_CNTL, 0x00000000u);
+   }
    emit_restore_ctx1(buf, cdw, R_028234_PA_SU_HARDWARE_SCREEN_OFFSET, 0x00000000u);
    emit_restore_ctx1(buf, cdw, R_028424_CB_DCC_CONTROL, 0x00000000u);
    emit_restore_ctx1(buf, cdw, R_0286D4_SPI_INTERP_CONTROL_0, 0x00000000u);
@@ -1461,6 +1463,7 @@ emit_restore_common_gfx10(uint32_t *buf, uint32_t *cdw, bool is_gfx10_3)
    emit_restore_ctx2(buf, cdw, R_028BD4_PA_SC_CENTROID_PRIORITY_0, 0x00000000u, 0x00000000u);
    emit_restore_ctx1(buf, cdw, R_028BDC_PA_SC_LINE_CNTL, 0x00000000u);
    emit_restore_ctx1(buf, cdw, R_028C40_PA_SC_SHADER_CONTROL, 0x00000000u);
+   emit_restore_ctx1(buf, cdw, R_028C4C_PA_SC_CONSERVATIVE_RASTERIZATION_CNTL, 0x00000000u);
    emit_restore_ctx2(buf, cdw, R_028C58_VGT_VERTEX_REUSE_BLOCK_CNTL, 0x0000000Eu, 0x00000010u);
 
    /* Restore SH registers modified by RADV dynamic pipeline/compute binds */
@@ -1480,6 +1483,7 @@ emit_restore_common_gfx10(uint32_t *buf, uint32_t *cdw, bool is_gfx10_3)
    if (is_gfx10_3) {
       emit_restore_ucfg1(buf, cdw, R_030980_GE_PC_ALLOC, 0x00000000u);
       emit_restore_ucfg1(buf, cdw, R_030988_GE_USER_VGPR_EN, 0x00000000u);
+      emit_restore_ucfg1(buf, cdw, R_03098C_GE_VRS_RATE, 0x00000000u);
    } else {
       /* On GFX10.1 (RDNA1), 0x30980 is GE_USER_VGPR_EN and 0x30988 does not exist */
       emit_restore_ucfg1(buf, cdw, R_030980_GE_USER_VGPR_EN, 0x00000000u);
