@@ -8,6 +8,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RADV_DYLIB="${ROOT_DIR}/build/mesa/src/amd/vulkan/libvulkan_radeon.dylib"
 LOADER_DYLIB="${ROOT_DIR}/build/vulkan-loader/loader/libvulkan.1.dylib"
+RADV_DRIRC_CONF="${ROOT_DIR}/third_party/mesa/src/amd/vulkan/00-radv-defaults.conf"
 DIST_DIR="${ROOT_DIR}/dist/AccelVK-macos-x86_64"
 
 if [ ! -f "${RADV_DYLIB}" ]; then
@@ -18,14 +19,21 @@ if [ ! -f "${LOADER_DYLIB}" ]; then
     echo "ERROR: ${LOADER_DYLIB} not found. Run ./scripts/build_radv_macos.sh --with-loader first." >&2
     exit 1
 fi
+if [ ! -f "${RADV_DRIRC_CONF}" ]; then
+    echo "ERROR: ${RADV_DRIRC_CONF} not found. Ensure third_party/mesa is checked out." >&2
+    exit 1
+fi
 
 rm -rf "${DIST_DIR}"
-mkdir -p "${DIST_DIR}"
+mkdir -p "${DIST_DIR}" "${DIST_DIR}/drirc.d"
 
 cp -f "${RADV_DYLIB}" "${DIST_DIR}/libvulkan_radeon.dylib"
 cp -f "${LOADER_DYLIB}" "${DIST_DIR}/libvulkan.1.dylib"
 ln -sf "libvulkan.1.dylib" "${DIST_DIR}/libvulkan.dylib"
 chmod 755 "${DIST_DIR}/libvulkan_radeon.dylib" "${DIST_DIR}/libvulkan.1.dylib"
+
+cp -f "${RADV_DRIRC_CONF}" "${DIST_DIR}/drirc.d/00-radv-defaults.conf"
+chmod 644 "${DIST_DIR}/drirc.d/00-radv-defaults.conf"
 
 # Relocate install_name IDs to @loader_path
 install_name_tool -id "@loader_path/libvulkan_radeon.dylib" "${DIST_DIR}/libvulkan_radeon.dylib"
@@ -86,6 +94,7 @@ cat > "${DIST_DIR}/USAGE.md" <<'EOF'
 - `libvulkan_radeon.dylib` — Mesa RADV + ACO Vulkan 1.4 ICD (`winsys/ioaccel` + zero-Metal `IOSurface`/`CALayer` WSI)
 - `libvulkan.1.dylib` / `libvulkan.dylib` — Khronos Vulkan Loader
 - `accelvk_icd.json` — Portable Vulkan ICD manifest (relative `./libvulkan_radeon.dylib`)
+- `drirc.d/00-radv-defaults.conf` — Upstream Mesa RADV application/engine workarounds (auto-loaded from `<dylib_dir>/drirc.d` when `DRIRC_CONFIGDIR` is unset)
 - `libzstd.1.dylib` — Bundled compression runtime (relocated to `@loader_path`)
 - `LICENSE` — GNU General Public License v3.0 (`GPL-3.0-only`)
 
@@ -159,5 +168,11 @@ for bin in "${DIST_DIR}"/*.dylib; do
     fi
 done
 
+if [ ! -s "${DIST_DIR}/drirc.d/00-radv-defaults.conf" ]; then
+    echo "ERROR: Missing or empty ${DIST_DIR}/drirc.d/00-radv-defaults.conf!" >&2
+    exit 1
+fi
+
 echo "RELEASE_HYGIENE=PASS"
 ls -lh "${DIST_DIR}"
+ls -lh "${DIST_DIR}/drirc.d"

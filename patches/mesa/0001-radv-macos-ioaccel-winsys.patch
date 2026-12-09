@@ -840,7 +840,7 @@ index f5a9aad..d868394 100644
  
     if (RADV_DEBUG(instance, STARTUP))
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 2128ce1..a411686 100644
+index 2128ce1..7cfd5ff 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -34,8 +34,11 @@
@@ -1020,7 +1020,28 @@ index 2128ce1..a411686 100644
     if (pdev->drm_device)
        ac_drm_device_deinitialize(pdev->drm_device);
  #endif
-@@ -2634,6 +2695,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2607,6 +2668,12 @@ radv_init_dri_options(struct radv_physical_device *pdev)
+    const uint32_t device_version = radv_get_driconf_device_version(pdev);
+    struct radv_drirc *drirc = &pdev->drirc;
+ 
++   bool log_non_default = RADV_DEBUG(instance, STARTUP) || RADV_DEBUG(instance, INFO);
++#ifdef __APPLE__
++   const char *accelvk_info = os_get_option("ACCELVK_INFO_LOG");
++   if (accelvk_info && accelvk_info[0] == '1')
++      log_non_default = true;
++#endif
+    radv_parse_dri_options(drirc, &(driConfigFileParseParams){
+                                     .driverName = "radv",
+                                     .deviceVersion = device_version,
+@@ -2614,6 +2681,7 @@ radv_init_dri_options(struct radv_physical_device *pdev)
+                                     .applicationVersion = instance->vk.app_info.app_version,
+                                     .engineName = instance->vk.app_info.engine_name,
+                                     .engineVersion = instance->vk.app_info.engine_version,
++                                    .logNonDefaultOptions = log_non_default,
+                                  });
+ 
+    if (instance->vk.app_info.engine_name && !strcmp(instance->vk.app_info.engine_name, "DXVK")) {
+@@ -2634,6 +2702,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  #else
     VkResult result;
     int fd = -1;
@@ -1031,7 +1052,7 @@ index 2128ce1..a411686 100644
     const char *path = drm_device->nodes[DRM_NODE_RENDER];
     enum radv_drm_device_type drm_device_type;
     drmVersionPtr version;
-@@ -2677,6 +2742,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2677,6 +2749,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  
     if (RADV_DEBUG(instance, STARTUP))
        fprintf(stderr, "radv: info: Found device '%s'.\n", path);
@@ -1039,7 +1060,7 @@ index 2128ce1..a411686 100644
  
     struct radv_physical_device *pdev =
        vk_zalloc2(&instance->vk.alloc, NULL, sizeof(*pdev), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-@@ -2706,8 +2772,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2706,8 +2779,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  
     struct radeon_winsys_info winsys_info;
  
@@ -1054,7 +1075,7 @@ index 2128ce1..a411686 100644
     if (result != VK_SUCCESS) {
        result = vk_errorf(instance, result, "failed to query GPU info");
        goto fail;
-@@ -2738,6 +2810,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2738,6 +2817,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     pdev->sync_types[num_sync_types++] = NULL;
     pdev->vk.supported_sync_types = pdev->sync_types;
  
@@ -1062,7 +1083,7 @@ index 2128ce1..a411686 100644
     if (instance->vk.enabled_extensions.KHR_display) {
        pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
        if (pdev->wsi_master_fd >= 0) {
-@@ -2756,6 +2829,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2756,6 +2836,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        if (fd != -1)
           pdev->wsi_syncobj_fd = os_dupfd_cloexec(fd);
     }
@@ -1070,7 +1091,7 @@ index 2128ce1..a411686 100644
  
     /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
     if (!radv_is_gpu_supported(&pdev->info)) {
-@@ -2898,6 +2972,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2898,6 +2979,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     radv_physical_device_get_supported_extensions(pdev, &pdev->vk.supported_extensions);
     radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
  
@@ -1078,7 +1099,7 @@ index 2128ce1..a411686 100644
     struct stat primary_stat = {0}, render_stat = {0};
  
     pdev->available_nodes = drm_device->available_nodes;
-@@ -2918,6 +2993,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2918,6 +3000,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        goto fail;
     }
     pdev->render_devid = render_stat.st_rdev;
@@ -1086,7 +1107,7 @@ index 2128ce1..a411686 100644
  
     if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
        result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
-@@ -2991,7 +3067,7 @@ fail_fd:
+@@ -2991,7 +3074,7 @@ fail_fd:
  VkResult
  create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
  {
@@ -1095,7 +1116,7 @@ index 2128ce1..a411686 100644
     bool supported_device = false;
  
     if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
-@@ -3014,6 +3090,26 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+@@ -3014,6 +3097,26 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
  #endif
  }
  
@@ -1122,7 +1143,7 @@ index 2128ce1..a411686 100644
  static VkQueueFlags
  radv_queue_family_protected_flag(const struct radv_physical_device *pdev, enum radv_queue_family qf)
  {
-@@ -3069,7 +3165,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
+@@ -3069,7 +3172,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
     if (radv_graphics_queue_enabled(pdev)) {
        if (*pCount >= 1) {
           VkQueueFlags gfx_flags =
@@ -1132,7 +1153,7 @@ index 2128ce1..a411686 100644
           *pQueueFamilyProperties[idx] = (VkQueueFamilyProperties){
              .queueFlags = gfx_flags | radv_queue_family_protected_flag(pdev, RADV_QUEUE_GENERAL),
              .queueCount = 1,
-@@ -3081,7 +3178,9 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
+@@ -3081,7 +3185,9 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
     }
  
     if (radv_compute_queue_enabled(pdev)) {
@@ -1143,7 +1164,7 @@ index 2128ce1..a411686 100644
        if (*pCount > idx) {
           *pQueueFamilyProperties[idx] = (VkQueueFamilyProperties){
              .queueFlags = compute_flags | radv_queue_family_protected_flag(pdev, RADV_QUEUE_COMPUTE),
-@@ -3108,7 +3207,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
+@@ -3108,7 +3214,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
     if (radv_transfer_queue_enabled(pdev)) {
        if (*pCount > idx) {
           *pQueueFamilyProperties[idx] = (VkQueueFamilyProperties){
@@ -1153,7 +1174,7 @@ index 2128ce1..a411686 100644
                            radv_queue_family_protected_flag(pdev, RADV_QUEUE_TRANSFER),
              .queueCount = pdev->info.ip[AMD_IP_SDMA].num_queues,
              .timestampValidBits = 64,
-@@ -3252,6 +3352,12 @@ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_hea
+@@ -3252,6 +3359,12 @@ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_hea
  {
     memset(heap_info, 0, sizeof(*heap_info));
  }
@@ -1350,6 +1371,79 @@ index e5d5125..7c2cfc3 100644
     DIR *dir = opendir(RADV_FTRACE_INSTANCE_PATH);
     if (!dir) {
        fprintf(stderr,
+diff --git a/src/util/xmlconfig.c b/src/util/xmlconfig.c
+index 81436d7..fe0ac66 100644
+--- a/src/util/xmlconfig.c
++++ b/src/util/xmlconfig.c
+@@ -43,6 +43,9 @@
+ #include <errno.h>
+ #include <dirent.h>
+ #include <sys/stat.h>
++#if defined(__APPLE__) && defined(HAVE_DLADDR)
++#include <dlfcn.h>
++#endif
+ #endif
+ #ifdef NO_REGEX
+ typedef int regex_t;
+@@ -1508,6 +1511,39 @@ driLogNonDefaultOptions(const driOptionCache *cache,
+    }
+ }
+ 
++#if WITH_XMLCONFIG && defined(__APPLE__) && defined(HAVE_DLADDR)
++static bool
++resolve_apple_drirc_dir(char *out_dir, size_t out_size)
++{
++   Dl_info dli;
++   if (!dladdr((const void *)&driParseConfigFiles, &dli) || !dli.dli_fname || !dli.dli_fname[0])
++      return false;
++
++   const char *candidates[2] = { dli.dli_fname, NULL };
++   char resolved_path[PATH_MAX];
++   if (realpath(dli.dli_fname, resolved_path) != NULL &&
++       strcmp(resolved_path, dli.dli_fname) != 0) {
++      candidates[1] = resolved_path;
++   }
++
++   for (unsigned i = 0; i < 2 && candidates[i]; i++) {
++      const char *slash = strrchr(candidates[i], '/');
++      if (!slash)
++         continue;
++      size_t dir_len = (size_t)(slash - candidates[i]);
++      if (dir_len + sizeof("/drirc.d") > out_size)
++         continue;
++      memcpy(out_dir, candidates[i], dir_len);
++      memcpy(out_dir + dir_len, "/drirc.d", sizeof("/drirc.d"));
++      struct stat st;
++      if (stat(out_dir, &st) == 0 && S_ISDIR(st.st_mode))
++         return true;
++   }
++
++   return false;
++}
++#endif
++
+ void
+ driParseConfigFiles(driOptionCache *cache, const driOptionCache *info,
+                     const driConfigFileParseParams *params)
+@@ -1549,7 +1585,18 @@ driParseConfigFiles(driOptionCache *cache, const driOptionCache *info,
+          free(dir);
+       }
+    } else {
++#if defined(__APPLE__) && defined(HAVE_DLADDR)
++      char bundle_dir[PATH_MAX];
++      if (resolve_apple_drirc_dir(bundle_dir, sizeof(bundle_dir))) {
++         if (params->logNonDefaultOptions)
++            mesa_log(MESA_LOG_INFO, params->driverName, "drirc: configdir=%s", bundle_dir);
++         parseConfigDir(&userData, bundle_dir);
++      } else {
++         parseConfigDir(&userData, DATADIR "/drirc.d");
++      }
++#else
+       parseConfigDir(&userData, DATADIR "/drirc.d");
++#endif
+       parseOneConfigFile(&userData, SYSCONFDIR "/drirc");
+    }
+ 
 diff --git a/src/vulkan/util/vk_dispatch_table_gen.py b/src/vulkan/util/vk_dispatch_table_gen.py
 index ea8ab13..879c175 100644
 --- a/src/vulkan/util/vk_dispatch_table_gen.py
