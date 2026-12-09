@@ -274,8 +274,8 @@ struct radv_ioaccel_slab {
    struct list_head link;
 };
 
-#define RADV_IOACCEL_SHMEM_POOL_MAX 64u
-#define RADV_IOACCEL_PAYLOAD_POOL_MAX 64u
+#define RADV_IOACCEL_SHMEM_POOL_MAX 192u
+#define RADV_IOACCEL_PAYLOAD_POOL_MAX 128u
 #define RADV_IOACCEL_PAYLOAD_INLINE_SIGS 4u
 
 typedef struct {
@@ -495,6 +495,7 @@ bool radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, st
 void radv_ioaccel_cs_init_functions(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_cs_init_restore_ib(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_cs_fini_restore_ib(struct radv_ioaccel_winsys *ws);
+uint32_t radv_ioaccel_get_max_gfx_inflight(void);
 bool radv_ioaccel_ctx_ensure_cq(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip);
 struct radv_ioaccel_submit_payload *radv_ioaccel_payload_acquire(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_payload_release(struct radv_ioaccel_winsys *ws, struct radv_ioaccel_submit_payload *p);
@@ -526,7 +527,7 @@ radv_ioaccel_prof_now_ns(void)
    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-void radv_ioaccel_prof_record_submit(uint64_t elapsed_ns);
+void radv_ioaccel_prof_record_submit(uint64_t elapsed_ns, uint64_t bp_wait_ns);
 void radv_ioaccel_prof_record_sync_wait(uint64_t elapsed_ns);
 void radv_ioaccel_prof_record_bo_create_kern(uint64_t alloc_size, uint64_t elapsed_ns);
 void radv_ioaccel_prof_record_bo_destroy_kern(uint64_t elapsed_ns);

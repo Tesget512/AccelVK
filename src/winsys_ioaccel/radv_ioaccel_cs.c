@@ -13,12 +13,44 @@
 #include <string.h>
 #include <time.h>
 
-#define RADV_IOACCEL_MAX_GFX_INFLIGHT 12u
+#define RADV_IOACCEL_MAX_GFX_INFLIGHT       64u
+#define RADV_IOACCEL_MIN_GFX_INFLIGHT       12u
+#define RADV_IOACCEL_MAX_GFX_INFLIGHT_CLAMP 128u
 
 #include "ac_cmdbuf_cp.h"
 #include "sid.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+
+static uint32_t g_max_gfx_inflight = RADV_IOACCEL_MAX_GFX_INFLIGHT;
+
+static void
+init_max_gfx_inflight_once(void)
+{
+   const char *env = getenv("RADV_IOACCEL_MAX_GFX_INFLIGHT");
+   if (!env || env[0] == '\0')
+      return;
+   char *end = NULL;
+   errno = 0;
+   long val = strtol(env, &end, 10);
+   if (end == env || (end && *end != '\0'))
+      return;
+   if (errno == ERANGE)
+      val = (val < 0) ? (long)RADV_IOACCEL_MIN_GFX_INFLIGHT : (long)RADV_IOACCEL_MAX_GFX_INFLIGHT_CLAMP;
+   if (val < (long)RADV_IOACCEL_MIN_GFX_INFLIGHT)
+      val = (long)RADV_IOACCEL_MIN_GFX_INFLIGHT;
+   else if (val > (long)RADV_IOACCEL_MAX_GFX_INFLIGHT_CLAMP)
+      val = (long)RADV_IOACCEL_MAX_GFX_INFLIGHT_CLAMP;
+   g_max_gfx_inflight = (uint32_t)val;
+}
+
+uint32_t
+radv_ioaccel_get_max_gfx_inflight(void)
+{
+   static pthread_once_t once = PTHREAD_ONCE_INIT;
+   pthread_once(&once, init_max_gfx_inflight_once);
+   return g_max_gfx_inflight;
+}
 
 struct radv_ioaccel_ib {
    struct radv_ioaccel_bo *bo; /* owned by CS if owned == true */
@@ -619,14 +651,17 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
     * starve WindowServer preemption or trip Apple's 6-second watchdog.
     * Pure-sync NOP relays carry zero GPU draw load and bypass backpressure stalls.
     */
+   uint32_t max_gfx_inflight = radv_ioaccel_get_max_gfx_inflight();
    uint64_t t_bp0 = perf ? t_all0 : 0;
+   uint64_t fprof_bp_ns = 0;
    if (ip == AMD_IP_GFX && !is_nop_sync &&
-       atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_acquire) >= RADV_IOACCEL_MAX_GFX_INFLIGHT) {
+       atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_acquire) >= max_gfx_inflight) {
+      uint64_t fprof_bp0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
       uint64_t deadline_ns = cs_mono_ns() + 2ULL * 1000000000ULL;
       pthread_mutex_lock(&ctx->inflight_mtx[AMD_IP_GFX]);
       atomic_fetch_add_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
       while (atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_seq_cst) >=
-             RADV_IOACCEL_MAX_GFX_INFLIGHT) {
+             max_gfx_inflight) {
          if (atomic_load_explicit(&ws->device_lost, memory_order_acquire)) {
             atomic_fetch_sub_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
             pthread_mutex_unlock(&ctx->inflight_mtx[AMD_IP_GFX]);
@@ -634,8 +669,9 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
          }
          uint64_t now_ns = cs_mono_ns();
          if (now_ns >= deadline_ns) {
-            fprintf(stderr, "radv-ioaccel: GFX backpressure TIMEOUT (inflight=%llu), tripping device_lost\n",
-                    (unsigned long long)atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_relaxed));
+            fprintf(stderr, "radv-ioaccel: GFX backpressure TIMEOUT (inflight=%llu, max=%u), tripping device_lost\n",
+                    (unsigned long long)atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_relaxed),
+                    max_gfx_inflight);
             atomic_store_explicit(&ws->device_lost, true, memory_order_release);
             atomic_fetch_sub_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
             pthread_mutex_unlock(&ctx->inflight_mtx[AMD_IP_GFX]);
@@ -649,10 +685,11 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
          if (pthread_cond_timedwait_relative_np(&ctx->inflight_cond[AMD_IP_GFX],
                                                 &ctx->inflight_mtx[AMD_IP_GFX], &rel_ts) == ETIMEDOUT &&
              atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_seq_cst) >=
-                RADV_IOACCEL_MAX_GFX_INFLIGHT &&
+                max_gfx_inflight &&
              cs_mono_ns() >= deadline_ns) {
-            fprintf(stderr, "radv-ioaccel: GFX backpressure TIMEOUT (inflight=%llu), tripping device_lost\n",
-                    (unsigned long long)atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_relaxed));
+            fprintf(stderr, "radv-ioaccel: GFX backpressure TIMEOUT (inflight=%llu, max=%u), tripping device_lost\n",
+                    (unsigned long long)atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_relaxed),
+                    max_gfx_inflight);
             atomic_store_explicit(&ws->device_lost, true, memory_order_release);
             atomic_fetch_sub_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
             pthread_mutex_unlock(&ctx->inflight_mtx[AMD_IP_GFX]);
@@ -661,6 +698,8 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
       }
       atomic_fetch_sub_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
       pthread_mutex_unlock(&ctx->inflight_mtx[AMD_IP_GFX]);
+      if (fprof)
+         fprof_bp_ns = radv_ioaccel_prof_now_ns() - fprof_bp0;
    }
    uint64_t t_bp1 = perf ? cs_mono_ns() : 0;
 
@@ -991,7 +1030,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
    pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
    if (fprof)
-      radv_ioaccel_prof_record_submit(radv_ioaccel_prof_now_ns() - fprof_t0);
+      radv_ioaccel_prof_record_submit(radv_ioaccel_prof_now_ns() - fprof_t0, fprof_bp_ns);
    for (uint32_t i = 0; i < cpu_sig_count; i++) {
       if (kr == kIOReturnSuccess)
          radv_ioaccel_sync_state_mark_pending(cpu_sig_states[i], cpu_sig_gens[i]);

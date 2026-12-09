@@ -61,6 +61,9 @@ struct accelvk_prof_frame {
    uint32_t submit_cnt;
    double submit_ms;
    double submit_max_ms;
+   uint32_t bp_wait_cnt;
+   double bp_wait_ms;
+   double bp_wait_max_ms;
    uint32_t sync_wait_cnt;
    double sync_wait_ms;
    double sync_wait_max_ms;
@@ -101,6 +104,7 @@ struct accelvk_prof_snapshot {
    struct accelvk_prof_sc_info swapchains[ACCELVK_PROF_MAX_SWAPCHAINS];
    uint32_t swapchain_count;
    uint64_t pre_submits;
+   uint64_t pre_bp_wait_ns;
    uint64_t pre_pso_cnt;
    uint64_t pre_pso_ns;
    uint64_t pre_bo_le4m_cnt;
@@ -115,6 +119,9 @@ struct accelvk_prof_state {
    atomic_uint_fast32_t cur_submit_cnt;
    atomic_uint_fast64_t cur_submit_ns;
    atomic_uint_fast64_t cur_submit_max_ns;
+   atomic_uint_fast32_t cur_bp_wait_cnt;
+   atomic_uint_fast64_t cur_bp_wait_ns;
+   atomic_uint_fast64_t cur_bp_wait_max_ns;
 
    atomic_uint_fast32_t cur_sync_wait_cnt;
    atomic_uint_fast64_t cur_sync_wait_ns;
@@ -154,6 +161,7 @@ struct accelvk_prof_state {
    uint32_t swapchain_count;
 
    uint64_t pre_submits;
+   uint64_t pre_bp_wait_ns;
    uint64_t pre_pso_cnt;
    uint64_t pre_pso_ns;
    uint64_t pre_bo_le4m_cnt;
@@ -225,11 +233,16 @@ radv_ioaccel_prof_in_wsi_blit_wait(void)
 }
 
 void
-radv_ioaccel_prof_record_submit(uint64_t elapsed_ns)
+radv_ioaccel_prof_record_submit(uint64_t elapsed_ns, uint64_t bp_wait_ns)
 {
    atomic_fetch_add_explicit(&g_prof.cur_submit_cnt, 1u, memory_order_relaxed);
    atomic_fetch_add_explicit(&g_prof.cur_submit_ns, elapsed_ns, memory_order_relaxed);
    prof_atomic_max_u64(&g_prof.cur_submit_max_ns, elapsed_ns);
+   if (bp_wait_ns > 0) {
+      atomic_fetch_add_explicit(&g_prof.cur_bp_wait_cnt, 1u, memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_prof.cur_bp_wait_ns, bp_wait_ns, memory_order_relaxed);
+      prof_atomic_max_u64(&g_prof.cur_bp_wait_max_ns, bp_wait_ns);
+   }
 }
 
 void
@@ -434,6 +447,7 @@ prof_snapshot_create_locked(void)
    memcpy(snap->swapchains, g_prof.swapchains,
           g_prof.swapchain_count * sizeof(g_prof.swapchains[0]));
    snap->pre_submits = g_prof.pre_submits;
+   snap->pre_bp_wait_ns = g_prof.pre_bp_wait_ns;
    snap->pre_pso_cnt = g_prof.pre_pso_cnt;
    snap->pre_pso_ns = g_prof.pre_pso_ns;
    snap->pre_bo_le4m_cnt = g_prof.pre_bo_le4m_cnt;
@@ -475,8 +489,9 @@ prof_write_snapshot_io_locked(struct accelvk_prof_snapshot *snap, const char *re
                         : 0.0;
 
    fprintf(fp, "=== AccelVK Slow-Frame Profiler Report (ACCELVK_FRAME_PROF) ===\n");
-   fprintf(fp, "pid=%d proc=%s flush_reason=%s clock=CLOCK_MONOTONIC_RAW slow_threshold_ms=33.0\n",
-           (int)getpid(), getprogname() ? getprogname() : "unknown", reason ? reason : "unknown");
+   fprintf(fp, "pid=%d proc=%s flush_reason=%s clock=CLOCK_MONOTONIC_RAW slow_threshold_ms=33.0 max_gfx_inflight=%u\n",
+           (int)getpid(), getprogname() ? getprogname() : "unknown", reason ? reason : "unknown",
+           radv_ioaccel_get_max_gfx_inflight());
    fprintf(fp, "total_frames=%llu sampled_frames=%zu%s slow_frames_gt33ms=%llu (%.2f%%) elapsed_s=%.3f avg_fps=%.2f\n",
            (unsigned long long)snap->total_frames, n,
            snap->frames_truncated ? " (capped)" : "",
@@ -497,14 +512,16 @@ prof_write_snapshot_io_locked(struct accelvk_prof_snapshot *snap, const char *re
                  sc->image_count);
       }
    }
-   fprintf(fp, "pre_first_present: submits=%llu pso=%llu (%.2f ms) bo_kern_le4m=%llu bo_kern_gt4m=%llu (%.2f MiB)\n",
+   fprintf(fp, "pre_first_present: submits=%llu bp_wait=%.2f ms pso=%llu (%.2f ms) bo_kern_le4m=%llu bo_kern_gt4m=%llu (%.2f MiB)\n",
            (unsigned long long)snap->pre_submits,
+           (double)snap->pre_bp_wait_ns / 1e6,
            (unsigned long long)snap->pre_pso_cnt, (double)snap->pre_pso_ns / 1e6,
            (unsigned long long)snap->pre_bo_le4m_cnt,
            (unsigned long long)snap->pre_bo_gt4m_cnt,
            (double)snap->pre_bo_gt4m_bytes / (1024.0 * 1024.0));
    fprintf(fp, "notes: pso_cnt/pso_ms hooked in Mesa RADV CreateGraphicsPipelines+CreateComputePipelines; "
-               "submit_ms covers full submit_ib_chunk (backpressure+snapshot+shmem+cq_submit); "
+               "submit_ms covers full submit_ib_chunk (bp_wait+snapshot+shmem+cq_submit); "
+               "bp_wait_ms is the GFX in-flight backpressure wait subset of submit_ms; "
                "sync_wait_ms covers blocking radv_ioaccel_sync_wait calls excluding WSI internal blit fence waits "
                "(reported in wsi_blit_wait_ms); multi-thread sums (sync_wait_ms/pso_ms/submit_ms) can exceed frame_ms.\n\n");
 
@@ -525,6 +542,9 @@ prof_write_snapshot_io_locked(struct accelvk_prof_snapshot *snap, const char *re
       PROF_EMIT_STAT("submit_cnt", submit_cnt);
       PROF_EMIT_STAT("submit_ms", submit_ms);
       PROF_EMIT_STAT("submit_max_ms", submit_max_ms);
+      PROF_EMIT_STAT("bp_wait_cnt", bp_wait_cnt);
+      PROF_EMIT_STAT("bp_wait_ms", bp_wait_ms);
+      PROF_EMIT_STAT("bp_wait_max_ms", bp_wait_max_ms);
       PROF_EMIT_STAT("sync_wait_cnt", sync_wait_cnt);
       PROF_EMIT_STAT("sync_wait_ms", sync_wait_ms);
       PROF_EMIT_STAT("sync_wait_max_ms", sync_wait_max_ms);
@@ -587,9 +607,9 @@ prof_write_snapshot_io_locked(struct accelvk_prof_snapshot *snap, const char *re
    qsort(snap->frames, n, sizeof(*snap->frames), prof_cmp_frame_desc);
    size_t top_k = MIN2(n, (size_t)30u);
    fprintf(fp, "\n--- Top %zu Slowest Frames (sorted by frame_ms desc) ---\n", top_k);
-   fprintf(fp, "%4s %7s %8s %5s %7s %7s %5s %8s %8s %5s %7s %5s %7s %7s %7s %7s %7s %7s %8s %5s %8s %7s %6s %7s %6s %s\n",
+   fprintf(fp, "%4s %7s %8s %5s %7s %7s %7s %5s %8s %8s %5s %7s %5s %7s %7s %7s %7s %7s %7s %8s %5s %8s %7s %6s %7s %6s %s\n",
            "rank", "frame", "frame_ms",
-           "sub_n", "sub_ms", "sub_max",
+           "sub_n", "sub_ms", "sub_max", "bp_ms",
            "sw_n", "sw_ms", "sw_max",
            "le4_n", "le4_ms",
            "gt4_n", "gt4_mb", "gt4_ms", "gt4_max",
@@ -600,11 +620,11 @@ prof_write_snapshot_io_locked(struct accelvk_prof_snapshot *snap, const char *re
    for (size_t i = 0; i < top_k; i++) {
       const struct accelvk_prof_frame *f = &snap->frames[i];
       fprintf(fp,
-              "%4zu %7llu %8.2f %5u %7.2f %7.2f %5u %8.2f %8.2f %5u %7.2f %5u %7.1f %7.2f %7.2f %7.2f %7.2f %7.2f %8.2f %5u %8.2f %7.1f %6.1f %7.1f %6u %ux%u/%s/%s/%ui%s\n",
+              "%4zu %7llu %8.2f %5u %7.2f %7.2f %7.2f %5u %8.2f %8.2f %5u %7.2f %5u %7.1f %7.2f %7.2f %7.2f %7.2f %7.2f %8.2f %5u %8.2f %7.1f %6.1f %7.1f %6u %ux%u/%s/%s/%ui%s\n",
               i + 1u,
               (unsigned long long)f->frame_idx,
               f->frame_ms,
-              f->submit_cnt, f->submit_ms, f->submit_max_ms,
+              f->submit_cnt, f->submit_ms, f->submit_max_ms, f->bp_wait_ms,
               f->sync_wait_cnt, f->sync_wait_ms, f->sync_wait_max_ms,
               f->bo_kern_le4m_cnt, f->bo_kern_le4m_ms,
               f->bo_kern_gt4m_cnt, f->bo_kern_gt4m_mb, f->bo_kern_gt4m_ms, f->bo_kern_gt4m_max_ms,
@@ -662,6 +682,9 @@ radv_ioaccel_prof_on_present(struct radv_ioaccel_winsys *ws, uint32_t sc_id,
    uint32_t submit_cnt = atomic_exchange_explicit(&g_prof.cur_submit_cnt, 0u, memory_order_relaxed);
    uint64_t submit_ns = atomic_exchange_explicit(&g_prof.cur_submit_ns, 0ULL, memory_order_relaxed);
    uint64_t submit_max_ns = atomic_exchange_explicit(&g_prof.cur_submit_max_ns, 0ULL, memory_order_relaxed);
+   uint32_t bp_cnt = atomic_exchange_explicit(&g_prof.cur_bp_wait_cnt, 0u, memory_order_relaxed);
+   uint64_t bp_ns = atomic_exchange_explicit(&g_prof.cur_bp_wait_ns, 0ULL, memory_order_relaxed);
+   uint64_t bp_max_ns = atomic_exchange_explicit(&g_prof.cur_bp_wait_max_ns, 0ULL, memory_order_relaxed);
 
    uint32_t sw_cnt = atomic_exchange_explicit(&g_prof.cur_sync_wait_cnt, 0u, memory_order_relaxed);
    uint64_t sw_ns = atomic_exchange_explicit(&g_prof.cur_sync_wait_ns, 0ULL, memory_order_relaxed);
@@ -698,6 +721,7 @@ radv_ioaccel_prof_on_present(struct radv_ioaccel_winsys *ws, uint32_t sc_id,
    /* First present on a swapchain establishes frame-boundary baseline without polluting frame #1 */
    if (g_prof.last_present_ns == 0 || g_prof.last_sc_id != sc_id) {
       g_prof.pre_submits += submit_cnt;
+      g_prof.pre_bp_wait_ns += bp_ns;
       g_prof.pre_pso_cnt += pso_cnt;
       g_prof.pre_pso_ns += pso_ns;
       g_prof.pre_bo_le4m_cnt += bo_le4m_cnt;
@@ -735,6 +759,9 @@ radv_ioaccel_prof_on_present(struct radv_ioaccel_winsys *ws, uint32_t sc_id,
          f->submit_cnt = submit_cnt;
          f->submit_ms = (double)submit_ns / 1e6;
          f->submit_max_ms = (double)submit_max_ns / 1e6;
+         f->bp_wait_cnt = bp_cnt;
+         f->bp_wait_ms = (double)bp_ns / 1e6;
+         f->bp_wait_max_ms = (double)bp_max_ns / 1e6;
          f->sync_wait_cnt = sw_cnt;
          f->sync_wait_ms = (double)sw_ns / 1e6;
          f->sync_wait_max_ms = (double)sw_max_ns / 1e6;
