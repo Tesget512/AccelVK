@@ -378,6 +378,196 @@ index 12690a2..28fc4a7 100644
    ],
    link_depends : vulkan_icd_link_depends,
    gnu_symbol_visibility : 'hidden',
+diff --git a/src/amd/vulkan/meta/radv_meta.h b/src/amd/vulkan/meta/radv_meta.h
+index 0780497..77ebbe0 100644
+--- a/src/amd/vulkan/meta/radv_meta.h
++++ b/src/amd/vulkan/meta/radv_meta.h
+@@ -339,6 +339,9 @@ struct radv_meta_cs_blit_info {
+    /* If false, DCC decompression and disablement won't be done if DCC formats are incompatible. */
+    bool check_dcc_format_compatibility;
+ 
++   /* Force source alpha channel to 1.0 via hardware texture descriptor swizzle (OPAQUE WSI). */
++   bool force_src_alpha_one;
++
+    unsigned num_regions;
+    const struct radv_meta_cs_blit_region *regions;
+ 
+@@ -475,6 +478,10 @@ void radv_meta_cs_clear_gfx12_hiz(struct radv_cmd_buffer *cmd_buffer, const stru
+ 
+ bool radv_meta_cs_blit_execute(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_blit_info *info);
+ 
++void radv_meta_blit_image_opaque(struct radv_cmd_buffer *cmd_buffer, struct radv_image *src_image,
++                                 VkImageLayout src_image_layout, struct radv_image *dst_image,
++                                 VkImageLayout dst_image_layout, const VkImageBlit2 *region);
++
+ bool radv_meta_gang_compute_begin(struct radv_cmd_buffer *cmd_buffer);
+ 
+ void radv_meta_gang_compute_end(struct radv_cmd_buffer *cmd_buffer);
+diff --git a/src/amd/vulkan/meta/radv_meta_blit.c b/src/amd/vulkan/meta/radv_meta_blit.c
+index eb61412..1ea9e85 100644
+--- a/src/amd/vulkan/meta/radv_meta_blit.c
++++ b/src/amd/vulkan/meta/radv_meta_blit.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "nir/radv_meta_nir.h"
++#include "radv_formats.h"
+ #include "radv_meta.h"
+ #include "radv_sampler.h"
+ #include "vk_shader_module.h"
+@@ -357,7 +358,8 @@ flip_coords(unsigned *src0, unsigned *src1, unsigned *dst0, unsigned *dst1)
+ 
+ static void
+ blit_image(struct radv_cmd_buffer *cmd_buffer, struct radv_image *src_image, VkImageLayout src_image_layout,
+-           struct radv_image *dst_image, VkImageLayout dst_image_layout, const VkImageBlit2 *region, VkFilter filter)
++           struct radv_image *dst_image, VkImageLayout dst_image_layout, const VkImageBlit2 *region, VkFilter filter,
++           bool force_alpha_one)
+ {
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    const VkImageSubresourceLayers *src_res = &region->srcSubresource;
+@@ -508,6 +510,13 @@ blit_image(struct radv_cmd_buffer *cmd_buffer, struct radv_image *src_image, VkI
+                               .image = radv_image_to_handle(src_image),
+                               .viewType = radv_meta_get_view_type(src_image, false),
+                               .format = src_image->vk.format,
++                              .components =
++                                 {
++                                    .r = VK_COMPONENT_SWIZZLE_IDENTITY,
++                                    .g = VK_COMPONENT_SWIZZLE_IDENTITY,
++                                    .b = VK_COMPONENT_SWIZZLE_IDENTITY,
++                                    .a = force_alpha_one ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_IDENTITY,
++                                 },
+                               .subresourceRange = {.aspectMask = src_res->aspectMask,
+                                                    .baseMipLevel = src_res->mipLevel,
+                                                    .levelCount = 1,
+@@ -623,7 +632,7 @@ radv_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pBlitI
+    if (!radv_meta_cs_blit_execute(cmd_buffer, &info)) {
+       for (unsigned r = 0; r < pBlitImageInfo->regionCount; r++) {
+          blit_image(cmd_buffer, src_image, pBlitImageInfo->srcImageLayout, dst_image, pBlitImageInfo->dstImageLayout,
+-                    &pBlitImageInfo->pRegions[r], pBlitImageInfo->filter);
++                    &pBlitImageInfo->pRegions[r], pBlitImageInfo->filter, false);
+       }
+    }
+ 
+@@ -633,3 +642,73 @@ radv_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pBlitI
+ 
+    STACK_ARRAY_FINISH(regions);
+ }
++
++void
++radv_meta_blit_image_opaque(struct radv_cmd_buffer *cmd_buffer, struct radv_image *src_image,
++                            VkImageLayout src_image_layout, struct radv_image *dst_image,
++                            VkImageLayout dst_image_layout, const VkImageBlit2 *region)
++{
++   radv_suspend_conditional_rendering(cmd_buffer);
++   radv_meta_begin(cmd_buffer);
++
++   const bool same_srgb = vk_format_is_srgb(src_image->vk.format) == vk_format_is_srgb(dst_image->vk.format);
++   struct radv_meta_cs_blit_region cs_region = {
++      .src_aspect = region->srcSubresource.aspectMask,
++      .dst_aspect = region->dstSubresource.aspectMask,
++      .src_format = same_srgb ? vk_format_no_srgb(src_image->vk.format) : src_image->vk.format,
++      .dst_format = same_srgb ? vk_format_no_srgb(dst_image->vk.format) : dst_image->vk.format,
++      .src_level = region->srcSubresource.mipLevel,
++      .dst_level = region->dstSubresource.mipLevel,
++      .src_offset = region->srcOffsets[0],
++      .dst_offset = region->dstOffsets[0],
++      .src_extent =
++         {
++            region->srcOffsets[1].x - region->srcOffsets[0].x,
++            region->srcOffsets[1].y - region->srcOffsets[0].y,
++            region->srcOffsets[1].z - region->srcOffsets[0].z,
++         },
++      .dst_extent =
++         {
++            region->dstOffsets[1].x - region->dstOffsets[0].x,
++            region->dstOffsets[1].y - region->dstOffsets[0].y,
++            region->dstOffsets[1].z - region->dstOffsets[0].z,
++         },
++   };
++
++   if (src_image->vk.image_type != VK_IMAGE_TYPE_3D) {
++      cs_region.src_offset.z = region->srcSubresource.baseArrayLayer;
++      cs_region.src_extent.z = vk_image_subresource_layer_count(&src_image->vk, &region->srcSubresource);
++   }
++   if (dst_image->vk.image_type != VK_IMAGE_TYPE_3D) {
++      cs_region.dst_offset.z = region->dstSubresource.baseArrayLayer;
++      cs_region.dst_extent.z = vk_image_subresource_layer_count(&dst_image->vk, &region->dstSubresource);
++   }
++
++   normalize_blit_axis(&cs_region.src_offset.x, &cs_region.src_extent.x, &cs_region.dst_offset.x,
++                       &cs_region.dst_extent.x);
++   normalize_blit_axis(&cs_region.src_offset.y, &cs_region.src_extent.y, &cs_region.dst_offset.y,
++                       &cs_region.dst_extent.y);
++   normalize_blit_axis(&cs_region.src_offset.z, &cs_region.src_extent.z, &cs_region.dst_offset.z,
++                       &cs_region.dst_extent.z);
++
++   const struct radv_meta_cs_blit_info info = {
++      .src_image = src_image,
++      .dst_image = dst_image,
++      .src_layout = src_image_layout,
++      .dst_layout = dst_image_layout,
++      .src_stencil_layout = src_image_layout,
++      .dst_stencil_layout = dst_image_layout,
++      .linear_filter = false,
++      .check_dcc_format_compatibility = true,
++      .force_src_alpha_one = true,
++      .num_regions = 1,
++      .regions = &cs_region,
++   };
++
++   if (!radv_meta_cs_blit_execute(cmd_buffer, &info)) {
++      blit_image(cmd_buffer, src_image, src_image_layout, dst_image, dst_image_layout, region, VK_FILTER_NEAREST, true);
++   }
++
++   radv_meta_end(cmd_buffer);
++   radv_resume_conditional_rendering(cmd_buffer);
++}
+diff --git a/src/amd/vulkan/meta/radv_meta_cs_blit.c b/src/amd/vulkan/meta/radv_meta_cs_blit.c
+index b3fe64c..429248e 100644
+--- a/src/amd/vulkan/meta/radv_meta_cs_blit.c
++++ b/src/amd/vulkan/meta/radv_meta_cs_blit.c
+@@ -645,7 +645,7 @@ static void
+ create_iview(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkFormat format, unsigned level,
+              VkImageAspectFlagBits aspect_mask, VkImageLayout layout, VkImageUsageFlags2KHR usage, bool is_src,
+              bool disable_compression, bool fmask_as_storage_image, bool nbc_workaround, unsigned base_layer,
+-             struct radv_image_view *iview)
++             bool force_alpha_one, struct radv_image_view *iview)
+ {
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+@@ -700,6 +700,13 @@ create_iview(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkFor
+          .image = radv_image_to_handle(image),
+          .viewType = radv_meta_get_view_type(image, false),
+          .format = is_src ? format : vk_format_no_srgb(format),
++         .components =
++            {
++               .r = VK_COMPONENT_SWIZZLE_IDENTITY,
++               .g = VK_COMPONENT_SWIZZLE_IDENTITY,
++               .b = VK_COMPONENT_SWIZZLE_IDENTITY,
++               .a = (is_src && force_alpha_one) ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_IDENTITY,
++            },
+          .subresourceRange =
+             {
+                .aspectMask = aspect_mask,
+@@ -974,7 +981,8 @@ execute_cs_blit(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_bl
+             create_iview(cmd_buffer, info->src_image, src_format, region->src_level, src_aspect,
+                          src_aspect & VK_IMAGE_ASPECT_STENCIL_BIT ? info->src_stencil_layout : info->src_layout,
+                          is_sampler ? VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR : VK_IMAGE_USAGE_2_STORAGE_BIT_KHR, is_src,
+-                         flags->disable_src_dcc, false, src_nbc_workaround, region->src_offset.z, &iviews[i]);
++                         flags->disable_src_dcc, false, src_nbc_workaround, region->src_offset.z,
++                         info->force_src_alpha_one, &iviews[i]);
+ 
+             if (is_combined_image_sampler) {
+                radv_sampler_init(device, &sampler,
+@@ -992,7 +1000,7 @@ execute_cs_blit(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_bl
+             create_iview(cmd_buffer, info->dst_image, dst_format, region->dst_level, dst_aspect,
+                          dst_aspect & VK_IMAGE_ASPECT_STENCIL_BIT ? info->dst_stencil_layout : info->dst_layout,
+                          VK_IMAGE_USAGE_2_STORAGE_BIT_KHR, is_src, flags->disable_dst_dcc, i == dst_fmask_binding,
+-                         dst_nbc_workaround, region->dst_offset.z, &iviews[i]);
++                         dst_nbc_workaround, region->dst_offset.z, false, &iviews[i]);
+          }
+ 
+          print_view_info(device, is_src ? "src" : "dst", info, region, &iviews[i], !is_sampler);
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
 index 4105774..cd1214c 100644
 --- a/src/amd/vulkan/radv_device.c

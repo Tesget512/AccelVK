@@ -36,6 +36,8 @@
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_queue.h"
+#include "radv_cmd_buffer.h"
+#include "meta/radv_meta.h"
 #include "winsys/ioaccel/radv_ioaccel_winsys.h"
 
 #include "util/u_math.h"
@@ -210,10 +212,13 @@ struct radv_macos_swapchain {
    VkFormat linear_format;
    VkColorSpaceKHR color_space;
    VkPresentModeKHR present_mode;
+   VkCompositeAlphaFlagBitsKHR composite_alpha;
    uint32_t iosurf_pixfmt;
    uint32_t iosurf_bpe;
    bool wants_edr;
    VkExtent2D extent;
+   uint32_t created_layer_w;
+   uint32_t created_layer_h;
    CGFloat created_scale;
    bool had_nonzero_layer_bounds;
    uint32_t stride;
@@ -504,8 +509,16 @@ wsi_check_swapchain_geometry(struct radv_macos_swapchain *sc)
    if (cur_w == 0 || cur_h == 0)
       return sc->had_nonzero_layer_bounds ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
 
-   sc->had_nonzero_layer_bounds = true;
-   if (cur_w != sc->extent.width || cur_h != sc->extent.height ||
+   if (!sc->had_nonzero_layer_bounds) {
+      sc->had_nonzero_layer_bounds = true;
+      sc->created_layer_w = cur_w;
+      sc->created_layer_h = cur_h;
+      sc->created_scale = cur_scale;
+      if (cur_w != sc->extent.width || cur_h != sc->extent.height)
+         return VK_SUBOPTIMAL_KHR;
+      return VK_SUCCESS;
+   }
+   if (cur_w != sc->created_layer_w || cur_h != sc->created_layer_h ||
        fabs(cur_scale - sc->created_scale) > 0.01) {
       return VK_SUBOPTIMAL_KHR;
    }
@@ -1121,6 +1134,8 @@ radv_CreateSwapchainKHR(VkDevice _device,
    sc->format = pCreateInfo->imageFormat;
    sc->color_space = pCreateInfo->imageColorSpace;
    sc->present_mode = pCreateInfo->presentMode;
+   sc->composite_alpha = pCreateInfo->compositeAlpha ? pCreateInfo->compositeAlpha
+                                                     : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
    wsi_choose_iosurface_format(sc->format, sc->color_space,
                                &sc->linear_format, &sc->use_direct_copy,
                                &sc->iosurf_pixfmt, &sc->iosurf_bpe, &sc->wants_edr);
@@ -1129,6 +1144,8 @@ radv_CreateSwapchainKHR(VkDevice _device,
    uint32_t init_layer_w = 0, init_layer_h = 0;
    CGFloat init_scale = 1.0;
    query_layer_pixel_size_and_scale(surf->layer, &init_layer_w, &init_layer_h, &init_scale);
+   sc->created_layer_w = init_layer_w;
+   sc->created_layer_h = init_layer_h;
    sc->created_scale = init_scale;
    sc->had_nonzero_layer_bounds = (init_layer_w > 0 && init_layer_h > 0);
 
@@ -1138,7 +1155,7 @@ radv_CreateSwapchainKHR(VkDevice _device,
    @autoreleasepool {
       CALayer *parent = sc->parent_layer;
       CALayer *sub = [[CALayer alloc] init];
-      sub.opaque = YES;
+      sub.opaque = (sc->composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? YES : NO;
       sub.contentsGravity = kCAGravityResize;
       sub.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
       sub.actions = @{
@@ -1433,7 +1450,33 @@ radv_CreateSwapchainKHR(VkDevice _device,
          disp->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre_bars);
 
-         if (sc->use_direct_copy) {
+         if (sc->composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
+            /* Enforce VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR in a single GPU pass by forcing
+             * source alpha to 1.0 via hardware texture descriptor swizzle (DST_SEL_W = 1).
+             * macOS WindowServer ignores CALayer.opaque for IOSurface formats with alpha
+             * ('BGRA', 'l10r', 'RGhA') and runs premultiplied unpremultiply/repremultiply
+             * during kIOSurfaceColorSpace conversion, turning alpha=0 pixels pure black.
+             */
+            VkImageBlit2 blit_region = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+               .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+               .srcOffsets = {
+                  { 0, 0, 0 },
+                  { (int32_t)sc->extent.width, (int32_t)sc->extent.height, 1 },
+               },
+               .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+               .dstOffsets = {
+                  { 0, 0, 0 },
+                  { (int32_t)sc->extent.width, (int32_t)sc->extent.height, 1 },
+               },
+            };
+            radv_meta_blit_image_opaque(radv_cmd_buffer_from_handle(cb),
+                                        radv_image_from_handle(img->image),
+                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        radv_image_from_handle(dst_img),
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                        &blit_region);
+         } else if (sc->use_direct_copy) {
             VkImageCopy copy_region = {
                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                .srcOffset = { 0, 0, 0 },
