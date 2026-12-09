@@ -610,6 +610,8 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    struct radv_ioaccel_winsys *ws = ctx->ws;
    if (atomic_load_explicit(&ws->device_lost, memory_order_acquire))
       return VK_ERROR_DEVICE_LOST;
+   bool fprof = radv_ioaccel_frame_prof_enabled();
+   uint64_t fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
    bool perf = cs_perf_enabled();
    uint64_t t_all0 = perf ? cs_mono_ns() : 0;
 
@@ -988,6 +990,8 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    uint64_t t_cq1 = perf ? cs_mono_ns() : 0;
    atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
    pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
+   if (fprof)
+      radv_ioaccel_prof_record_submit(radv_ioaccel_prof_now_ns() - fprof_t0);
    for (uint32_t i = 0; i < cpu_sig_count; i++) {
       if (kr == kIOReturnSuccess)
          radv_ioaccel_sync_state_mark_pending(cpu_sig_states[i], cpu_sig_gens[i]);

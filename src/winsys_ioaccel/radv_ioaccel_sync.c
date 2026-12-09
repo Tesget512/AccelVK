@@ -312,6 +312,8 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
    }
 
    atomic_fetch_add_explicit(&st->waiters, 1, memory_order_relaxed);
+   bool fprof = radv_ioaccel_frame_prof_enabled() && !radv_ioaccel_prof_in_wsi_blit_wait();
+   uint64_t fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
    VkResult res = VK_SUCCESS;
 
    /* Mesa passes abs_timeout_ns on os_time_get_nano() (CLOCK_MONOTONIC) clock;
@@ -352,6 +354,8 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
 
    atomic_fetch_sub_explicit(&st->waiters, 1, memory_order_relaxed);
    pthread_mutex_unlock(&st->mtx);
+   if (fprof)
+      radv_ioaccel_prof_record_sync_wait(radv_ioaccel_prof_now_ns() - fprof_t0);
    return res;
 }
 

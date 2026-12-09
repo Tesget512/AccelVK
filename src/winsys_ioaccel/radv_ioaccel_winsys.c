@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ac_linux_drm.h"
 #include "addrlib/src/amdgpu_asic_addr.h"
@@ -29,6 +30,779 @@ _Static_assert(sizeof(radv_ioaccel_seg_rsrc_hdr_t) == 0x18, "seg rsrc hdr size m
 _Static_assert(sizeof(radv_ioaccel_rsrc_group_t) == 0x58, "rsrc group size mismatch");
 _Static_assert(sizeof(radv_ioaccel_kcmd_event_t) == 0x18, "kcmd event size mismatch");
 _Static_assert(sizeof(radv_ioaccel_mtlevent_t) == 0x18, "mtlevent size mismatch");
+
+/* =========================================================================
+ * Zero-Overhead Slow-Frame Profiler (env: ACCELVK_FRAME_PROF=<log_path>)
+ * Default disabled: hot paths execute a single static bool check (no locks,
+ * no clock_gettime, no I/O).
+ * ========================================================================= */
+
+#define ACCELVK_PROF_BO_SMALL_LIMIT   (4ULL * 1024ULL * 1024ULL)
+#define ACCELVK_PROF_SLOW_FRAME_NS    33000000ULL
+#define ACCELVK_PROF_FLUSH_INTERVAL   300ULL
+#define ACCELVK_PROF_MAX_FRAMES       262144u
+#define ACCELVK_PROF_MAX_SWAPCHAINS   32u
+
+bool g_accelvk_frame_prof_enabled = false;
+static _Thread_local bool g_prof_tls_in_wsi_blit_wait = false;
+
+struct accelvk_prof_sc_info {
+   uint32_t sc_id;
+   uint32_t width;
+   uint32_t height;
+   VkFormat format;
+   VkPresentModeKHR present_mode;
+   uint32_t image_count;
+};
+
+struct accelvk_prof_frame {
+   uint64_t frame_idx;
+   double frame_ms;
+   uint32_t submit_cnt;
+   double submit_ms;
+   double submit_max_ms;
+   uint32_t sync_wait_cnt;
+   double sync_wait_ms;
+   double sync_wait_max_ms;
+   uint32_t bo_kern_le4m_cnt;
+   double bo_kern_le4m_ms;
+   uint32_t bo_kern_gt4m_cnt;
+   double bo_kern_gt4m_mb;
+   double bo_kern_gt4m_ms;
+   double bo_kern_gt4m_max_ms;
+   uint32_t bo_destroy_kern_cnt;
+   double bo_destroy_kern_ms;
+   double wsi_acq_ms;
+   double wsi_pres_ms;
+   double wsi_blit_wait_ms;
+   double wsi_vsync_ms;
+   uint32_t pso_cnt;
+   double pso_ms;
+   float vram_mib;
+   float vram_vis_mib;
+   float gart_mib;
+   uint32_t bo_count;
+   uint32_t sc_width;
+   uint32_t sc_height;
+   VkFormat sc_format;
+   VkPresentModeKHR sc_present_mode;
+   uint32_t sc_image_count;
+   bool is_slow;
+};
+
+struct accelvk_prof_snapshot {
+   struct accelvk_prof_frame *frames;
+   size_t frame_count;
+   uint64_t total_frames;
+   uint64_t slow_frames;
+   uint64_t total_frame_ns;
+   bool frames_truncated;
+   struct accelvk_prof_sc_info active_sc;
+   struct accelvk_prof_sc_info swapchains[ACCELVK_PROF_MAX_SWAPCHAINS];
+   uint32_t swapchain_count;
+   uint64_t pre_submits;
+   uint64_t pre_pso_cnt;
+   uint64_t pre_pso_ns;
+   uint64_t pre_bo_le4m_cnt;
+   uint64_t pre_bo_gt4m_cnt;
+   uint64_t pre_bo_gt4m_bytes;
+};
+
+struct accelvk_prof_state {
+   char log_path[1024];
+
+   /* Lock-free per-frame live accumulators (swapped to 0 on vkQueuePresentKHR) */
+   atomic_uint_fast32_t cur_submit_cnt;
+   atomic_uint_fast64_t cur_submit_ns;
+   atomic_uint_fast64_t cur_submit_max_ns;
+
+   atomic_uint_fast32_t cur_sync_wait_cnt;
+   atomic_uint_fast64_t cur_sync_wait_ns;
+   atomic_uint_fast64_t cur_sync_wait_max_ns;
+
+   atomic_uint_fast32_t cur_bo_le4m_cnt;
+   atomic_uint_fast64_t cur_bo_le4m_ns;
+   atomic_uint_fast32_t cur_bo_gt4m_cnt;
+   atomic_uint_fast64_t cur_bo_gt4m_bytes;
+   atomic_uint_fast64_t cur_bo_gt4m_ns;
+   atomic_uint_fast64_t cur_bo_gt4m_max_ns;
+
+   atomic_uint_fast32_t cur_bo_destroy_cnt;
+   atomic_uint_fast64_t cur_bo_destroy_ns;
+
+   atomic_uint_fast64_t cur_wsi_acq_ns;
+   atomic_uint_fast64_t cur_wsi_blit_wait_ns;
+   atomic_uint_fast64_t cur_wsi_vsync_ns;
+
+   atomic_uint_fast32_t cur_pso_cnt;
+   atomic_uint_fast64_t cur_pso_ns;
+
+   /* Frame history state (touched only on present / swapchain create / flush) */
+   pthread_mutex_t mtx;
+   uint32_t last_sc_id;
+   uint64_t last_present_ns;
+   uint64_t total_frames;
+   uint64_t slow_frames;
+   uint64_t total_frame_ns;
+   struct accelvk_prof_frame *frames;
+   size_t frame_count;
+   size_t frame_cap;
+   bool frames_truncated;
+
+   struct accelvk_prof_sc_info active_sc;
+   struct accelvk_prof_sc_info swapchains[ACCELVK_PROF_MAX_SWAPCHAINS];
+   uint32_t swapchain_count;
+
+   uint64_t pre_submits;
+   uint64_t pre_pso_cnt;
+   uint64_t pre_pso_ns;
+   uint64_t pre_bo_le4m_cnt;
+   uint64_t pre_bo_gt4m_cnt;
+   uint64_t pre_bo_gt4m_bytes;
+
+   dispatch_queue_t flush_dq;
+   bool async_flush_queued;
+   uint64_t last_sync_flushed_frames;
+
+   /* Independent file-I/O lock (never acquired while holding mtx) */
+   pthread_mutex_t flush_io_mtx;
+   uint64_t last_written_frames;
+   bool exiting;
+};
+
+static struct accelvk_prof_state g_prof = {
+   .mtx = PTHREAD_MUTEX_INITIALIZER,
+   .flush_io_mtx = PTHREAD_MUTEX_INITIALIZER,
+};
+
+static inline void
+prof_atomic_max_u64(atomic_uint_fast64_t *dst, uint64_t val)
+{
+   uint64_t cur = atomic_load_explicit(dst, memory_order_relaxed);
+   while (val > cur &&
+          !atomic_compare_exchange_weak_explicit(dst, &cur, val,
+                                                 memory_order_relaxed,
+                                                 memory_order_relaxed)) {
+   }
+}
+
+__attribute__((constructor))
+static void
+accelvk_frame_prof_init(void)
+{
+   const char *path = getenv("ACCELVK_FRAME_PROF");
+   if (!path || path[0] == '\0') {
+      g_accelvk_frame_prof_enabled = false;
+      return;
+   }
+   strncpy(g_prof.log_path, path, sizeof(g_prof.log_path) - 1u);
+   g_prof.log_path[sizeof(g_prof.log_path) - 1u] = '\0';
+   g_accelvk_frame_prof_enabled = true;
+}
+
+__attribute__((destructor))
+static void
+accelvk_frame_prof_fini(void)
+{
+   if (!g_accelvk_frame_prof_enabled)
+      return;
+   radv_ioaccel_prof_flush("exit");
+   pthread_mutex_lock(&g_prof.flush_io_mtx);
+   g_prof.exiting = true;
+   pthread_mutex_unlock(&g_prof.flush_io_mtx);
+}
+
+void
+radv_ioaccel_prof_set_in_wsi_blit_wait(bool in_wait)
+{
+   g_prof_tls_in_wsi_blit_wait = in_wait;
+}
+
+bool
+radv_ioaccel_prof_in_wsi_blit_wait(void)
+{
+   return g_prof_tls_in_wsi_blit_wait;
+}
+
+void
+radv_ioaccel_prof_record_submit(uint64_t elapsed_ns)
+{
+   atomic_fetch_add_explicit(&g_prof.cur_submit_cnt, 1u, memory_order_relaxed);
+   atomic_fetch_add_explicit(&g_prof.cur_submit_ns, elapsed_ns, memory_order_relaxed);
+   prof_atomic_max_u64(&g_prof.cur_submit_max_ns, elapsed_ns);
+}
+
+void
+radv_ioaccel_prof_record_sync_wait(uint64_t elapsed_ns)
+{
+   atomic_fetch_add_explicit(&g_prof.cur_sync_wait_cnt, 1u, memory_order_relaxed);
+   atomic_fetch_add_explicit(&g_prof.cur_sync_wait_ns, elapsed_ns, memory_order_relaxed);
+   prof_atomic_max_u64(&g_prof.cur_sync_wait_max_ns, elapsed_ns);
+}
+
+void
+radv_ioaccel_prof_record_bo_create_kern(uint64_t alloc_size, uint64_t elapsed_ns)
+{
+   if (alloc_size <= ACCELVK_PROF_BO_SMALL_LIMIT) {
+      atomic_fetch_add_explicit(&g_prof.cur_bo_le4m_cnt, 1u, memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_prof.cur_bo_le4m_ns, elapsed_ns, memory_order_relaxed);
+   } else {
+      atomic_fetch_add_explicit(&g_prof.cur_bo_gt4m_cnt, 1u, memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_prof.cur_bo_gt4m_bytes, alloc_size, memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_prof.cur_bo_gt4m_ns, elapsed_ns, memory_order_relaxed);
+      prof_atomic_max_u64(&g_prof.cur_bo_gt4m_max_ns, elapsed_ns);
+   }
+}
+
+void
+radv_ioaccel_prof_record_bo_destroy_kern(uint64_t elapsed_ns)
+{
+   atomic_fetch_add_explicit(&g_prof.cur_bo_destroy_cnt, 1u, memory_order_relaxed);
+   atomic_fetch_add_explicit(&g_prof.cur_bo_destroy_ns, elapsed_ns, memory_order_relaxed);
+}
+
+void
+radv_ioaccel_prof_record_wsi_acq(uint64_t elapsed_ns)
+{
+   atomic_fetch_add_explicit(&g_prof.cur_wsi_acq_ns, elapsed_ns, memory_order_relaxed);
+}
+
+void
+radv_ioaccel_prof_record_wsi_blit_wait(uint64_t elapsed_ns)
+{
+   atomic_fetch_add_explicit(&g_prof.cur_wsi_blit_wait_ns, elapsed_ns, memory_order_relaxed);
+}
+
+void
+radv_ioaccel_prof_record_wsi_vsync_wait(uint64_t elapsed_ns)
+{
+   atomic_fetch_add_explicit(&g_prof.cur_wsi_vsync_ns, elapsed_ns, memory_order_relaxed);
+}
+
+void
+radv_ioaccel_prof_record_pso(uint32_t count, uint64_t elapsed_ns)
+{
+   atomic_fetch_add_explicit(&g_prof.cur_pso_cnt, count, memory_order_relaxed);
+   atomic_fetch_add_explicit(&g_prof.cur_pso_ns, elapsed_ns, memory_order_relaxed);
+}
+
+void
+radv_ioaccel_prof_record_swapchain(uint32_t sc_id, uint32_t width, uint32_t height,
+                                   VkFormat format, VkPresentModeKHR present_mode,
+                                   uint32_t image_count)
+{
+   pthread_mutex_lock(&g_prof.mtx);
+   struct accelvk_prof_sc_info info = {
+      .sc_id = sc_id,
+      .width = width,
+      .height = height,
+      .format = format,
+      .present_mode = present_mode,
+      .image_count = image_count,
+   };
+   if (g_prof.swapchain_count < ACCELVK_PROF_MAX_SWAPCHAINS)
+      g_prof.swapchains[g_prof.swapchain_count++] = info;
+   g_prof.active_sc = info;
+   pthread_mutex_unlock(&g_prof.mtx);
+}
+
+static const char *
+prof_format_name(VkFormat fmt)
+{
+   switch (fmt) {
+   case VK_FORMAT_B8G8R8A8_UNORM:          return "B8G8R8A8_UNORM";
+   case VK_FORMAT_B8G8R8A8_SRGB:           return "B8G8R8A8_SRGB";
+   case VK_FORMAT_R8G8B8A8_UNORM:          return "R8G8B8A8_UNORM";
+   case VK_FORMAT_R8G8B8A8_SRGB:           return "R8G8B8A8_SRGB";
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return "A2B10G10R10_UNORM";
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return "A2R10G10B10_UNORM";
+   case VK_FORMAT_R16G16B16A16_SFLOAT:     return "R16G16B16A16_SFLOAT";
+   default:                                return "OTHER";
+   }
+}
+
+static const char *
+prof_format_short(VkFormat fmt)
+{
+   switch (fmt) {
+   case VK_FORMAT_B8G8R8A8_UNORM:          return "BGRA8U";
+   case VK_FORMAT_B8G8R8A8_SRGB:           return "BGRA8S";
+   case VK_FORMAT_R8G8B8A8_UNORM:          return "RGBA8U";
+   case VK_FORMAT_R8G8B8A8_SRGB:           return "RGBA8S";
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return "A2B10";
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return "A2R10";
+   case VK_FORMAT_R16G16B16A16_SFLOAT:     return "RGBA16F";
+   default:                                return "FMT";
+   }
+}
+
+static const char *
+prof_present_mode_name(VkPresentModeKHR mode)
+{
+   switch (mode) {
+   case VK_PRESENT_MODE_IMMEDIATE_KHR:    return "IMMEDIATE";
+   case VK_PRESENT_MODE_MAILBOX_KHR:      return "MAILBOX";
+   case VK_PRESENT_MODE_FIFO_KHR:         return "FIFO";
+   case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_RELAXED";
+   default:                               return "OTHER";
+   }
+}
+
+static const char *
+prof_present_mode_short(VkPresentModeKHR mode)
+{
+   switch (mode) {
+   case VK_PRESENT_MODE_IMMEDIATE_KHR:    return "IMM";
+   case VK_PRESENT_MODE_MAILBOX_KHR:      return "MBX";
+   case VK_PRESENT_MODE_FIFO_KHR:         return "FIFO";
+   case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFOR";
+   default:                               return "PM";
+   }
+}
+
+static int
+prof_cmp_double_asc(const void *a, const void *b)
+{
+   double da = *(const double *)a;
+   double db = *(const double *)b;
+   return (da < db) ? -1 : ((da > db) ? 1 : 0);
+}
+
+static int
+prof_cmp_frame_desc(const void *a, const void *b)
+{
+   const struct accelvk_prof_frame *fa = (const struct accelvk_prof_frame *)a;
+   const struct accelvk_prof_frame *fb = (const struct accelvk_prof_frame *)b;
+   if (fa->frame_ms > fb->frame_ms)
+      return -1;
+   if (fa->frame_ms < fb->frame_ms)
+      return 1;
+   return (fa->frame_idx < fb->frame_idx) ? -1 : ((fa->frame_idx > fb->frame_idx) ? 1 : 0);
+}
+
+static double
+prof_percentile(const double *sorted, size_t n, double p)
+{
+   if (n == 0)
+      return 0.0;
+   if (n == 1)
+      return sorted[0];
+   double idx = (p / 100.0) * (double)(n - 1u);
+   size_t lo = (size_t)idx;
+   size_t hi = (lo + 1u < n) ? (lo + 1u) : lo;
+   double frac = idx - (double)lo;
+   return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+static void
+prof_print_metric_row(FILE *fp, const char *name, double *buf, size_t n)
+{
+   double sum = 0.0;
+   for (size_t i = 0; i < n; i++)
+      sum += buf[i];
+   qsort(buf, n, sizeof(double), prof_cmp_double_asc);
+   double mean = sum / (double)n;
+   double p50 = prof_percentile(buf, n, 50.0);
+   double p95 = prof_percentile(buf, n, 95.0);
+   double p99 = prof_percentile(buf, n, 99.0);
+   double vmax = buf[n - 1u];
+   fprintf(fp, "%-22s | %10.3f | %10.3f | %10.3f | %10.3f | %10.3f | %12.3f\n",
+           name, mean, p50, p95, p99, vmax, sum);
+}
+
+static struct accelvk_prof_snapshot *
+prof_snapshot_create_locked(void)
+{
+   if (g_prof.frame_count == 0)
+      return NULL;
+   struct accelvk_prof_snapshot *snap = calloc(1, sizeof(*snap));
+   if (!snap)
+      return NULL;
+   snap->frames = malloc(g_prof.frame_count * sizeof(*snap->frames));
+   if (!snap->frames) {
+      free(snap);
+      return NULL;
+   }
+   memcpy(snap->frames, g_prof.frames, g_prof.frame_count * sizeof(*snap->frames));
+   snap->frame_count = g_prof.frame_count;
+   snap->total_frames = g_prof.total_frames;
+   snap->slow_frames = g_prof.slow_frames;
+   snap->total_frame_ns = g_prof.total_frame_ns;
+   snap->frames_truncated = g_prof.frames_truncated;
+   snap->active_sc = g_prof.active_sc;
+   snap->swapchain_count = g_prof.swapchain_count;
+   memcpy(snap->swapchains, g_prof.swapchains,
+          g_prof.swapchain_count * sizeof(g_prof.swapchains[0]));
+   snap->pre_submits = g_prof.pre_submits;
+   snap->pre_pso_cnt = g_prof.pre_pso_cnt;
+   snap->pre_pso_ns = g_prof.pre_pso_ns;
+   snap->pre_bo_le4m_cnt = g_prof.pre_bo_le4m_cnt;
+   snap->pre_bo_gt4m_cnt = g_prof.pre_bo_gt4m_cnt;
+   snap->pre_bo_gt4m_bytes = g_prof.pre_bo_gt4m_bytes;
+   return snap;
+}
+
+static void
+prof_snapshot_free(struct accelvk_prof_snapshot *snap)
+{
+   if (!snap)
+      return;
+   free(snap->frames);
+   free(snap);
+}
+
+static void
+prof_write_snapshot_io_locked(struct accelvk_prof_snapshot *snap, const char *reason)
+{
+   if (!snap || snap->frame_count == 0 || g_prof.log_path[0] == '\0')
+      return;
+
+   char tmp_path[1088];
+   snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", g_prof.log_path, (int)getpid());
+   FILE *fp = fopen(tmp_path, "w");
+   if (!fp) {
+      fprintf(stderr, "radv-ioaccel: ACCELVK_FRAME_PROF fopen(%s) failed: %s\n",
+              tmp_path, strerror(errno));
+      return;
+   }
+
+   size_t n = snap->frame_count;
+   double *vals = malloc(n * sizeof(double));
+   double elapsed_s = (double)snap->total_frame_ns / 1e9;
+   double avg_fps = (elapsed_s > 0.0) ? ((double)snap->total_frames / elapsed_s) : 0.0;
+   double slow_pct = (snap->total_frames > 0)
+                        ? (100.0 * (double)snap->slow_frames / (double)snap->total_frames)
+                        : 0.0;
+
+   fprintf(fp, "=== AccelVK Slow-Frame Profiler Report (ACCELVK_FRAME_PROF) ===\n");
+   fprintf(fp, "pid=%d proc=%s flush_reason=%s clock=CLOCK_MONOTONIC_RAW slow_threshold_ms=33.0\n",
+           (int)getpid(), getprogname() ? getprogname() : "unknown", reason ? reason : "unknown");
+   fprintf(fp, "total_frames=%llu sampled_frames=%zu%s slow_frames_gt33ms=%llu (%.2f%%) elapsed_s=%.3f avg_fps=%.2f\n",
+           (unsigned long long)snap->total_frames, n,
+           snap->frames_truncated ? " (capped)" : "",
+           (unsigned long long)snap->slow_frames, slow_pct, elapsed_s, avg_fps);
+   fprintf(fp, "active_swapchain: sc#%u %ux%u format=%s(%d) presentMode=%s(%d) imageCount=%u\n",
+           snap->active_sc.sc_id, snap->active_sc.width, snap->active_sc.height,
+           prof_format_name(snap->active_sc.format), (int)snap->active_sc.format,
+           prof_present_mode_name(snap->active_sc.present_mode), (int)snap->active_sc.present_mode,
+           snap->active_sc.image_count);
+   if (snap->swapchain_count > 0) {
+      fprintf(fp, "swapchains_created=%u:\n", snap->swapchain_count);
+      for (uint32_t i = 0; i < snap->swapchain_count; i++) {
+         const struct accelvk_prof_sc_info *sc = &snap->swapchains[i];
+         fprintf(fp, "  sc#%u: %ux%u format=%s(%d) presentMode=%s(%d) imageCount=%u\n",
+                 sc->sc_id, sc->width, sc->height,
+                 prof_format_name(sc->format), (int)sc->format,
+                 prof_present_mode_name(sc->present_mode), (int)sc->present_mode,
+                 sc->image_count);
+      }
+   }
+   fprintf(fp, "pre_first_present: submits=%llu pso=%llu (%.2f ms) bo_kern_le4m=%llu bo_kern_gt4m=%llu (%.2f MiB)\n",
+           (unsigned long long)snap->pre_submits,
+           (unsigned long long)snap->pre_pso_cnt, (double)snap->pre_pso_ns / 1e6,
+           (unsigned long long)snap->pre_bo_le4m_cnt,
+           (unsigned long long)snap->pre_bo_gt4m_cnt,
+           (double)snap->pre_bo_gt4m_bytes / (1024.0 * 1024.0));
+   fprintf(fp, "notes: pso_cnt/pso_ms hooked in Mesa RADV CreateGraphicsPipelines+CreateComputePipelines; "
+               "submit_ms covers full submit_ib_chunk (backpressure+snapshot+shmem+cq_submit); "
+               "sync_wait_ms covers blocking radv_ioaccel_sync_wait calls excluding WSI internal blit fence waits "
+               "(reported in wsi_blit_wait_ms); multi-thread sums (sync_wait_ms/pso_ms/submit_ms) can exceed frame_ms.\n\n");
+
+   if (vals) {
+      fprintf(fp, "--- Global Statistics (N = %zu frames) ---\n", n);
+      fprintf(fp, "%-22s | %10s | %10s | %10s | %10s | %10s | %12s\n",
+              "Metric", "Mean", "p50", "p95", "p99", "Max", "Total");
+      fprintf(fp, "-----------------------+------------+------------+------------+------------+------------+-------------\n");
+
+#define PROF_EMIT_STAT(label, field_expr)                      \
+      do {                                                     \
+         for (size_t _i = 0; _i < n; _i++)                     \
+            vals[_i] = (double)(snap->frames[_i].field_expr);  \
+         prof_print_metric_row(fp, label, vals, n);            \
+      } while (0)
+
+      PROF_EMIT_STAT("frame_ms", frame_ms);
+      PROF_EMIT_STAT("submit_cnt", submit_cnt);
+      PROF_EMIT_STAT("submit_ms", submit_ms);
+      PROF_EMIT_STAT("submit_max_ms", submit_max_ms);
+      PROF_EMIT_STAT("sync_wait_cnt", sync_wait_cnt);
+      PROF_EMIT_STAT("sync_wait_ms", sync_wait_ms);
+      PROF_EMIT_STAT("sync_wait_max_ms", sync_wait_max_ms);
+      PROF_EMIT_STAT("bo_kern_le4m_cnt", bo_kern_le4m_cnt);
+      PROF_EMIT_STAT("bo_kern_le4m_ms", bo_kern_le4m_ms);
+      PROF_EMIT_STAT("bo_kern_gt4m_cnt", bo_kern_gt4m_cnt);
+      PROF_EMIT_STAT("bo_kern_gt4m_mb", bo_kern_gt4m_mb);
+      PROF_EMIT_STAT("bo_kern_gt4m_ms", bo_kern_gt4m_ms);
+      PROF_EMIT_STAT("bo_kern_gt4m_max_ms", bo_kern_gt4m_max_ms);
+      PROF_EMIT_STAT("bo_destroy_kern_cnt", bo_destroy_kern_cnt);
+      PROF_EMIT_STAT("bo_destroy_kern_ms", bo_destroy_kern_ms);
+      PROF_EMIT_STAT("wsi_acq_ms", wsi_acq_ms);
+      PROF_EMIT_STAT("wsi_pres_ms", wsi_pres_ms);
+      PROF_EMIT_STAT("wsi_blit_wait_ms", wsi_blit_wait_ms);
+      PROF_EMIT_STAT("wsi_vsync_ms", wsi_vsync_ms);
+      PROF_EMIT_STAT("pso_cnt", pso_cnt);
+      PROF_EMIT_STAT("pso_ms", pso_ms);
+      PROF_EMIT_STAT("vram_mib", vram_mib);
+      PROF_EMIT_STAT("vram_vis_mib", vram_vis_mib);
+      PROF_EMIT_STAT("gart_mib", gart_mib);
+      PROF_EMIT_STAT("bo_list_cnt", bo_count);
+#undef PROF_EMIT_STAT
+      free(vals);
+   }
+
+   /* Slow-frame (>33ms) memory & BO summary */
+   size_t slow_n = 0;
+   double s_vram_sum = 0.0, s_vram_max = 0.0;
+   double s_vvis_sum = 0.0, s_vvis_max = 0.0;
+   double s_gart_sum = 0.0, s_gart_max = 0.0;
+   double s_bo_sum = 0.0;
+   uint32_t s_bo_max = 0;
+   for (size_t i = 0; i < n; i++) {
+      if (!snap->frames[i].is_slow)
+         continue;
+      slow_n++;
+      s_vram_sum += snap->frames[i].vram_mib;
+      s_vvis_sum += snap->frames[i].vram_vis_mib;
+      s_gart_sum += snap->frames[i].gart_mib;
+      s_bo_sum += (double)snap->frames[i].bo_count;
+      if (snap->frames[i].vram_mib > s_vram_max) s_vram_max = snap->frames[i].vram_mib;
+      if (snap->frames[i].vram_vis_mib > s_vvis_max) s_vvis_max = snap->frames[i].vram_vis_mib;
+      if (snap->frames[i].gart_mib > s_gart_max) s_gart_max = snap->frames[i].gart_mib;
+      if (snap->frames[i].bo_count > s_bo_max) s_bo_max = snap->frames[i].bo_count;
+   }
+   fprintf(fp, "\n--- Slow-Frame (> 33.0 ms) Memory & Active Parent BO Snapshot ---\n");
+   if (slow_n > 0) {
+      fprintf(fp, "count=%zu (%.2f%%) | VRAM_MiB mean=%.1f max=%.1f | VRAM_VIS_MiB mean=%.1f max=%.1f | "
+                  "GART_MiB mean=%.1f max=%.1f | bo_list_cnt mean=%.1f max=%u\n",
+              slow_n, 100.0 * (double)slow_n / (double)n,
+              s_vram_sum / (double)slow_n, s_vram_max,
+              s_vvis_sum / (double)slow_n, s_vvis_max,
+              s_gart_sum / (double)slow_n, s_gart_max,
+              s_bo_sum / (double)slow_n, s_bo_max);
+   } else {
+      fprintf(fp, "count=0 (no frames > 33.0 ms)\n");
+   }
+
+   /* Top 30 slowest frames sorted by frame_ms descending */
+   qsort(snap->frames, n, sizeof(*snap->frames), prof_cmp_frame_desc);
+   size_t top_k = MIN2(n, (size_t)30u);
+   fprintf(fp, "\n--- Top %zu Slowest Frames (sorted by frame_ms desc) ---\n", top_k);
+   fprintf(fp, "%4s %7s %8s %5s %7s %7s %5s %8s %8s %5s %7s %5s %7s %7s %7s %7s %7s %7s %8s %5s %8s %7s %6s %7s %6s %s\n",
+           "rank", "frame", "frame_ms",
+           "sub_n", "sub_ms", "sub_max",
+           "sw_n", "sw_ms", "sw_max",
+           "le4_n", "le4_ms",
+           "gt4_n", "gt4_mb", "gt4_ms", "gt4_max",
+           "bdel_ms",
+           "acq_ms", "pres_ms", "blitw_ms",
+           "pso_n", "pso_ms",
+           "vram_mb", "vvis_m", "gart_mb", "bo_cnt", "swapchain");
+   for (size_t i = 0; i < top_k; i++) {
+      const struct accelvk_prof_frame *f = &snap->frames[i];
+      fprintf(fp,
+              "%4zu %7llu %8.2f %5u %7.2f %7.2f %5u %8.2f %8.2f %5u %7.2f %5u %7.1f %7.2f %7.2f %7.2f %7.2f %7.2f %8.2f %5u %8.2f %7.1f %6.1f %7.1f %6u %ux%u/%s/%s/%ui%s\n",
+              i + 1u,
+              (unsigned long long)f->frame_idx,
+              f->frame_ms,
+              f->submit_cnt, f->submit_ms, f->submit_max_ms,
+              f->sync_wait_cnt, f->sync_wait_ms, f->sync_wait_max_ms,
+              f->bo_kern_le4m_cnt, f->bo_kern_le4m_ms,
+              f->bo_kern_gt4m_cnt, f->bo_kern_gt4m_mb, f->bo_kern_gt4m_ms, f->bo_kern_gt4m_max_ms,
+              f->bo_destroy_kern_ms,
+              f->wsi_acq_ms, f->wsi_pres_ms, f->wsi_blit_wait_ms,
+              f->pso_cnt, f->pso_ms,
+              f->vram_mib, f->vram_vis_mib, f->gart_mib, f->bo_count,
+              f->sc_width, f->sc_height,
+              prof_format_short(f->sc_format),
+              prof_present_mode_short(f->sc_present_mode),
+              f->sc_image_count,
+              f->is_slow ? "*" : "");
+   }
+
+   fflush(fp);
+   fclose(fp);
+   rename(tmp_path, g_prof.log_path);
+   g_prof.last_written_frames = snap->total_frames;
+}
+
+void
+radv_ioaccel_prof_flush(const char *reason)
+{
+   if (!g_accelvk_frame_prof_enabled)
+      return;
+
+   pthread_mutex_lock(&g_prof.mtx);
+   if (g_prof.frame_count == 0 ||
+       (g_prof.last_sync_flushed_frames == g_prof.total_frames && g_prof.last_sync_flushed_frames > 0)) {
+      pthread_mutex_unlock(&g_prof.mtx);
+      return;
+   }
+   struct accelvk_prof_snapshot *snap = prof_snapshot_create_locked();
+   if (snap)
+      g_prof.last_sync_flushed_frames = g_prof.total_frames;
+   pthread_mutex_unlock(&g_prof.mtx);
+
+   if (!snap)
+      return;
+
+   pthread_mutex_lock(&g_prof.flush_io_mtx);
+   prof_write_snapshot_io_locked(snap, reason);
+   pthread_mutex_unlock(&g_prof.flush_io_mtx);
+   prof_snapshot_free(snap);
+}
+
+void
+radv_ioaccel_prof_on_present(struct radv_ioaccel_winsys *ws, uint32_t sc_id,
+                             uint32_t width, uint32_t height,
+                             VkFormat format, VkPresentModeKHR present_mode,
+                             uint32_t image_count, uint64_t wsi_pres_ns,
+                             uint64_t present_end_ns)
+{
+   /* Harvest lock-free live accumulators into local variables */
+   uint32_t submit_cnt = atomic_exchange_explicit(&g_prof.cur_submit_cnt, 0u, memory_order_relaxed);
+   uint64_t submit_ns = atomic_exchange_explicit(&g_prof.cur_submit_ns, 0ULL, memory_order_relaxed);
+   uint64_t submit_max_ns = atomic_exchange_explicit(&g_prof.cur_submit_max_ns, 0ULL, memory_order_relaxed);
+
+   uint32_t sw_cnt = atomic_exchange_explicit(&g_prof.cur_sync_wait_cnt, 0u, memory_order_relaxed);
+   uint64_t sw_ns = atomic_exchange_explicit(&g_prof.cur_sync_wait_ns, 0ULL, memory_order_relaxed);
+   uint64_t sw_max_ns = atomic_exchange_explicit(&g_prof.cur_sync_wait_max_ns, 0ULL, memory_order_relaxed);
+
+   uint32_t bo_le4m_cnt = atomic_exchange_explicit(&g_prof.cur_bo_le4m_cnt, 0u, memory_order_relaxed);
+   uint64_t bo_le4m_ns = atomic_exchange_explicit(&g_prof.cur_bo_le4m_ns, 0ULL, memory_order_relaxed);
+   uint32_t bo_gt4m_cnt = atomic_exchange_explicit(&g_prof.cur_bo_gt4m_cnt, 0u, memory_order_relaxed);
+   uint64_t bo_gt4m_bytes = atomic_exchange_explicit(&g_prof.cur_bo_gt4m_bytes, 0ULL, memory_order_relaxed);
+   uint64_t bo_gt4m_ns = atomic_exchange_explicit(&g_prof.cur_bo_gt4m_ns, 0ULL, memory_order_relaxed);
+   uint64_t bo_gt4m_max_ns = atomic_exchange_explicit(&g_prof.cur_bo_gt4m_max_ns, 0ULL, memory_order_relaxed);
+
+   uint32_t bo_del_cnt = atomic_exchange_explicit(&g_prof.cur_bo_destroy_cnt, 0u, memory_order_relaxed);
+   uint64_t bo_del_ns = atomic_exchange_explicit(&g_prof.cur_bo_destroy_ns, 0ULL, memory_order_relaxed);
+
+   uint64_t wsi_acq_ns = atomic_exchange_explicit(&g_prof.cur_wsi_acq_ns, 0ULL, memory_order_relaxed);
+   uint64_t wsi_bw_ns = atomic_exchange_explicit(&g_prof.cur_wsi_blit_wait_ns, 0ULL, memory_order_relaxed);
+   uint64_t wsi_vs_ns = atomic_exchange_explicit(&g_prof.cur_wsi_vsync_ns, 0ULL, memory_order_relaxed);
+
+   uint32_t pso_cnt = atomic_exchange_explicit(&g_prof.cur_pso_cnt, 0u, memory_order_relaxed);
+   uint64_t pso_ns = atomic_exchange_explicit(&g_prof.cur_pso_ns, 0ULL, memory_order_relaxed);
+
+   struct accelvk_prof_snapshot *async_snap = NULL;
+   dispatch_queue_t async_dq = NULL;
+
+   pthread_mutex_lock(&g_prof.mtx);
+   g_prof.active_sc.sc_id = sc_id;
+   g_prof.active_sc.width = width;
+   g_prof.active_sc.height = height;
+   g_prof.active_sc.format = format;
+   g_prof.active_sc.present_mode = present_mode;
+   g_prof.active_sc.image_count = image_count;
+
+   /* First present on a swapchain establishes frame-boundary baseline without polluting frame #1 */
+   if (g_prof.last_present_ns == 0 || g_prof.last_sc_id != sc_id) {
+      g_prof.pre_submits += submit_cnt;
+      g_prof.pre_pso_cnt += pso_cnt;
+      g_prof.pre_pso_ns += pso_ns;
+      g_prof.pre_bo_le4m_cnt += bo_le4m_cnt;
+      g_prof.pre_bo_gt4m_cnt += bo_gt4m_cnt;
+      g_prof.pre_bo_gt4m_bytes += bo_gt4m_bytes;
+      g_prof.last_sc_id = sc_id;
+      g_prof.last_present_ns = present_end_ns;
+      pthread_mutex_unlock(&g_prof.mtx);
+      return;
+   }
+
+   uint64_t frame_ns = (present_end_ns > g_prof.last_present_ns)
+                          ? (present_end_ns - g_prof.last_present_ns)
+                          : 0ULL;
+   g_prof.last_present_ns = present_end_ns;
+   g_prof.total_frames++;
+   g_prof.total_frame_ns += frame_ns;
+   bool is_slow = (frame_ns > ACCELVK_PROF_SLOW_FRAME_NS);
+   if (is_slow)
+      g_prof.slow_frames++;
+
+   if (g_prof.frame_count < ACCELVK_PROF_MAX_FRAMES) {
+      if (g_prof.frame_count == g_prof.frame_cap) {
+         size_t new_cap = g_prof.frame_cap ? MIN2(g_prof.frame_cap * 2u, (size_t)ACCELVK_PROF_MAX_FRAMES) : 4096u;
+         struct accelvk_prof_frame *nf = realloc(g_prof.frames, new_cap * sizeof(*nf));
+         if (nf) {
+            g_prof.frames = nf;
+            g_prof.frame_cap = new_cap;
+         }
+      }
+      if (g_prof.frame_count < g_prof.frame_cap) {
+         struct accelvk_prof_frame *f = &g_prof.frames[g_prof.frame_count++];
+         f->frame_idx = g_prof.total_frames;
+         f->frame_ms = (double)frame_ns / 1e6;
+         f->submit_cnt = submit_cnt;
+         f->submit_ms = (double)submit_ns / 1e6;
+         f->submit_max_ms = (double)submit_max_ns / 1e6;
+         f->sync_wait_cnt = sw_cnt;
+         f->sync_wait_ms = (double)sw_ns / 1e6;
+         f->sync_wait_max_ms = (double)sw_max_ns / 1e6;
+         f->bo_kern_le4m_cnt = bo_le4m_cnt;
+         f->bo_kern_le4m_ms = (double)bo_le4m_ns / 1e6;
+         f->bo_kern_gt4m_cnt = bo_gt4m_cnt;
+         f->bo_kern_gt4m_mb = (double)bo_gt4m_bytes / (1024.0 * 1024.0);
+         f->bo_kern_gt4m_ms = (double)bo_gt4m_ns / 1e6;
+         f->bo_kern_gt4m_max_ms = (double)bo_gt4m_max_ns / 1e6;
+         f->bo_destroy_kern_cnt = bo_del_cnt;
+         f->bo_destroy_kern_ms = (double)bo_del_ns / 1e6;
+         f->wsi_acq_ms = (double)wsi_acq_ns / 1e6;
+         f->wsi_pres_ms = (double)wsi_pres_ns / 1e6;
+         f->wsi_blit_wait_ms = (double)wsi_bw_ns / 1e6;
+         f->wsi_vsync_ms = (double)wsi_vs_ns / 1e6;
+         f->pso_cnt = pso_cnt;
+         f->pso_ms = (double)pso_ns / 1e6;
+         if (ws) {
+            f->vram_mib = (float)atomic_load_explicit(&ws->allocated_vram, memory_order_relaxed) / (1024.0f * 1024.0f);
+            f->vram_vis_mib = (float)atomic_load_explicit(&ws->allocated_vram_vis, memory_order_relaxed) / (1024.0f * 1024.0f);
+            f->gart_mib = (float)atomic_load_explicit(&ws->allocated_gtt, memory_order_relaxed) / (1024.0f * 1024.0f);
+            f->bo_count = atomic_load_explicit(&ws->bo_count_atomic, memory_order_relaxed);
+         } else {
+            f->vram_mib = 0.0f;
+            f->vram_vis_mib = 0.0f;
+            f->gart_mib = 0.0f;
+            f->bo_count = 0u;
+         }
+         f->sc_width = width;
+         f->sc_height = height;
+         f->sc_format = format;
+         f->sc_present_mode = present_mode;
+         f->sc_image_count = image_count;
+         f->is_slow = is_slow;
+      }
+   } else {
+      g_prof.frames_truncated = true;
+   }
+
+   if ((g_prof.total_frames % ACCELVK_PROF_FLUSH_INTERVAL) == 0ULL && !g_prof.async_flush_queued) {
+      if (!g_prof.flush_dq) {
+         dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+         g_prof.flush_dq = dispatch_queue_create("accelvk.prof.flush", qa);
+      }
+      if (g_prof.flush_dq) {
+         async_snap = prof_snapshot_create_locked();
+         if (async_snap) {
+            g_prof.async_flush_queued = true;
+            async_dq = g_prof.flush_dq;
+         }
+      }
+   }
+   pthread_mutex_unlock(&g_prof.mtx);
+
+   if (async_snap && async_dq) {
+      dispatch_async(async_dq, ^{
+         pthread_mutex_lock(&g_prof.flush_io_mtx);
+         if (!g_prof.exiting && async_snap->total_frames > g_prof.last_written_frames)
+            prof_write_snapshot_io_locked(async_snap, "periodic_300");
+         pthread_mutex_unlock(&g_prof.flush_io_mtx);
+         prof_snapshot_free(async_snap);
+         pthread_mutex_lock(&g_prof.mtx);
+         g_prof.async_flush_queued = false;
+         pthread_mutex_unlock(&g_prof.mtx);
+      });
+   }
+}
 
 bool
 radv_ioaccel_api_load(radv_ioaccel_api_t *api)
@@ -1064,16 +1838,27 @@ radv_ioaccel_buffer_create_raw(struct radv_ioaccel_winsys *ws, uint64_t size, un
       a.gpu_va_len = alloc_size;
    }
 
+   bool fprof = radv_ioaccel_frame_prof_enabled();
+   uint64_t fprof_kern_ns = 0;
+   uint64_t fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
    CFTypeRef ref = ws->api.res_create(ws->shared, &a, sizeof(a));
+   if (fprof)
+      fprof_kern_ns += radv_ioaccel_prof_now_ns() - fprof_t0;
    if (!ref && use_wc) {
       /* Kernel rejected WC cache_mode 0x400; fall back to default WB 0x00 */
       a.cache_mode = 0x00u;
+      fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
       ref = ws->api.res_create(ws->shared, &a, sizeof(a));
+      if (fprof)
+         fprof_kern_ns += radv_ioaccel_prof_now_ns() - fprof_t0;
    }
    if (!ref && ws->bo_cache_count > 0) {
       /* Purge idle BO reuse cache on memory pressure and retry before failing */
       radv_ioaccel_bo_cache_purge(ws);
+      fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
       ref = ws->api.res_create(ws->shared, &a, sizeof(a));
+      if (fprof)
+         fprof_kern_ns += radv_ioaccel_prof_now_ns() - fprof_t0;
    }
    if (!ref && va_hint != 0 && address == 0) {
       /* Fallback without explicit VA hint if hint collided or was rejected */
@@ -1085,8 +1870,13 @@ radv_ioaccel_buffer_create_raw(struct radv_ioaccel_winsys *ws, uint64_t size, un
       }
       a.gpu_va_hint = 0;
       a.gpu_va_len = 0;
+      fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
       ref = ws->api.res_create(ws->shared, &a, sizeof(a));
+      if (fprof)
+         fprof_kern_ns += radv_ioaccel_prof_now_ns() - fprof_t0;
    }
+   if (fprof)
+      radv_ioaccel_prof_record_bo_create_kern(alloc_size, fprof_kern_ns);
    if (!ref) {
       if (vma_heap_id != RADV_IOACCEL_VMA_NONE) {
          pthread_mutex_lock(&ws->va_mtx);
@@ -1179,6 +1969,7 @@ radv_ioaccel_buffer_create_raw(struct radv_ioaccel_winsys *ws, uint64_t size, un
    pthread_mutex_lock(&ws->bo_list_mtx);
    list_addtail(&bo->global_link, &ws->bo_list);
    ws->bo_count++;
+   atomic_store_explicit(&ws->bo_count_atomic, ws->bo_count, memory_order_relaxed);
    ws->bo_list_gen++;
    pthread_mutex_unlock(&ws->bo_list_mtx);
 
@@ -1189,9 +1980,13 @@ radv_ioaccel_buffer_create_raw(struct radv_ioaccel_winsys *ws, uint64_t size, un
 static void
 radv_ioaccel_buffer_destroy_raw(struct radv_ioaccel_winsys *ws, struct radv_ioaccel_bo *bo)
 {
+   bool fprof = radv_ioaccel_frame_prof_enabled();
+   uint64_t fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
+
    pthread_mutex_lock(&ws->bo_list_mtx);
    list_del(&bo->global_link);
    ws->bo_count--;
+   atomic_store_explicit(&ws->bo_count_atomic, ws->bo_count, memory_order_relaxed);
    ws->bo_list_gen++;
    pthread_mutex_unlock(&ws->bo_list_mtx);
 
@@ -1232,6 +2027,8 @@ radv_ioaccel_buffer_destroy_raw(struct radv_ioaccel_winsys *ws, struct radv_ioac
    if (bo->ref)
       CFRelease(bo->ref);
    free(bo);
+   if (fprof)
+      radv_ioaccel_prof_record_bo_destroy_kern(radv_ioaccel_prof_now_ns() - fprof_t0);
 }
 
 static void
@@ -1561,6 +2358,7 @@ radv_ioaccel_winsys_import_iosurface(struct radeon_winsys *_ws,
    pthread_mutex_lock(&ws->bo_list_mtx);
    list_addtail(&bo->global_link, &ws->bo_list);
    ws->bo_count++;
+   atomic_store_explicit(&ws->bo_count_atomic, ws->bo_count, memory_order_relaxed);
    ws->bo_list_gen++;
    pthread_mutex_unlock(&ws->bo_list_mtx);
 
@@ -2149,6 +2947,9 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
    if (!ws)
       return;
 
+   if (radv_ioaccel_frame_prof_enabled())
+      radv_ioaccel_prof_flush("winsys_destroy");
+
    radv_ioaccel_bo_wait_for_idle(_ws, NULL);
    radv_ioaccel_cs_fini_restore_ib(ws);
    radv_ioaccel_bo_cache_purge(ws);
@@ -2219,6 +3020,7 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    atomic_init(&ws->device_lost, false);
    pthread_mutex_init(&ws->bo_list_mtx, NULL);
    list_inithead(&ws->bo_list);
+   atomic_init(&ws->bo_count_atomic, 0);
    ws->bo_list_gen = 1;
    ws->bo_snap_gen = 0;
    pthread_rwlock_init(&ws->bo_destroy_rwlock, NULL);

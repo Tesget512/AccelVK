@@ -15,6 +15,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "ac_gpu_info.h"
 #include "radv_radeon_winsys.h"
@@ -325,6 +326,7 @@ struct radv_ioaccel_winsys {
    pthread_mutex_t bo_list_mtx;
    struct list_head bo_list;
    uint32_t bo_count;
+   atomic_uint_fast32_t bo_count_atomic;
    uint64_t bo_list_gen;
 
    /* Cached flat snapshot of all live parent BOs (rebuilt under bo_list_mtx only when bo_list_gen changes) */
@@ -506,5 +508,42 @@ bool radv_ioaccel_shmem_acquire(struct radv_ioaccel_winsys *ws, uint32_t min_byt
                                 bool *out_pool_hit);
 void radv_ioaccel_shmem_release(struct radv_ioaccel_winsys *ws, uint32_t id,
                                 void *va, uint32_t size);
+
+/* Optional zero-overhead slow-frame profiler (enabled via ACCELVK_FRAME_PROF=<log_path>) */
+extern bool g_accelvk_frame_prof_enabled;
+
+static inline bool
+radv_ioaccel_frame_prof_enabled(void)
+{
+   return __builtin_expect(g_accelvk_frame_prof_enabled, 0);
+}
+
+static inline uint64_t
+radv_ioaccel_prof_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+void radv_ioaccel_prof_record_submit(uint64_t elapsed_ns);
+void radv_ioaccel_prof_record_sync_wait(uint64_t elapsed_ns);
+void radv_ioaccel_prof_record_bo_create_kern(uint64_t alloc_size, uint64_t elapsed_ns);
+void radv_ioaccel_prof_record_bo_destroy_kern(uint64_t elapsed_ns);
+void radv_ioaccel_prof_record_wsi_acq(uint64_t elapsed_ns);
+void radv_ioaccel_prof_record_wsi_blit_wait(uint64_t elapsed_ns);
+void radv_ioaccel_prof_record_wsi_vsync_wait(uint64_t elapsed_ns);
+void radv_ioaccel_prof_record_pso(uint32_t count, uint64_t elapsed_ns);
+void radv_ioaccel_prof_set_in_wsi_blit_wait(bool in_wait);
+bool radv_ioaccel_prof_in_wsi_blit_wait(void);
+void radv_ioaccel_prof_record_swapchain(uint32_t sc_id, uint32_t width, uint32_t height,
+                                        VkFormat format, VkPresentModeKHR present_mode,
+                                        uint32_t image_count);
+void radv_ioaccel_prof_on_present(struct radv_ioaccel_winsys *ws, uint32_t sc_id,
+                                  uint32_t width, uint32_t height,
+                                  VkFormat format, VkPresentModeKHR present_mode,
+                                  uint32_t image_count, uint64_t wsi_pres_ns,
+                                  uint64_t present_end_ns);
+void radv_ioaccel_prof_flush(const char *reason);
 
 #endif /* RADV_IOACCEL_WINSYS_H */

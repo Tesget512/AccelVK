@@ -1165,6 +1165,76 @@ index fbf31ce..34274d6 100644
  
  void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
  
+diff --git a/src/amd/vulkan/radv_pipeline_compute.c b/src/amd/vulkan/radv_pipeline_compute.c
+index aac588a..7456e0e 100644
+--- a/src/amd/vulkan/radv_pipeline_compute.c
++++ b/src/amd/vulkan/radv_pipeline_compute.c
+@@ -18,6 +18,9 @@
+ #include "radv_shader_compute.h"
+ #include "vk_pipeline.h"
+ #include "vk_util.h"
++#ifdef __APPLE__
++#include "winsys/ioaccel/radv_ioaccel_winsys.h"
++#endif
+ 
+ void
+ radv_compute_pipeline_hash(const struct radv_device *device, const VkComputePipelineCreateInfo *pCreateInfo,
+@@ -179,6 +182,10 @@ radv_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache, uin
+                             const VkComputePipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator,
+                             VkPipeline *pPipelines)
+ {
++#ifdef __APPLE__
++   bool fprof = radv_ioaccel_frame_prof_enabled();
++   uint64_t fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
++#endif
+    VkResult result = VK_SUCCESS;
+    unsigned i = 0;
+ 
+@@ -198,5 +205,9 @@ radv_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache, uin
+    for (; i < count; ++i)
+       pPipelines[i] = VK_NULL_HANDLE;
+ 
++#ifdef __APPLE__
++   if (fprof)
++      radv_ioaccel_prof_record_pso(count, radv_ioaccel_prof_now_ns() - fprof_t0);
++#endif
+    return result;
+ }
+diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+index 8e0c436..ed8bb8e 100644
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -24,6 +24,9 @@
+ #include "shader_enums.h"
+ #include "vk_pipeline.h"
+ #include "vk_util.h"
++#ifdef __APPLE__
++#include "winsys/ioaccel/radv_ioaccel_winsys.h"
++#endif
+ 
+ #include "ac_shader_util.h"
+ 
+@@ -1839,6 +1842,10 @@ radv_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache, ui
+                              const VkGraphicsPipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator,
+                              VkPipeline *pPipelines)
+ {
++#ifdef __APPLE__
++   bool fprof = radv_ioaccel_frame_prof_enabled();
++   uint64_t fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
++#endif
+    VkResult result = VK_SUCCESS;
+    unsigned i = 0;
+ 
+@@ -1862,5 +1869,9 @@ radv_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache, ui
+    for (; i < count; ++i)
+       pPipelines[i] = VK_NULL_HANDLE;
+ 
++#ifdef __APPLE__
++   if (fprof)
++      radv_ioaccel_prof_record_pso(count, radv_ioaccel_prof_now_ns() - fprof_t0);
++#endif
+    return result;
+ }
 diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
 index 4365607..54ae4c7 100644
 --- a/src/amd/vulkan/radv_queue.c

@@ -630,9 +630,20 @@ present_thread_main(void *arg)
 
       struct radv_macos_iosurf_slot *slot = &sc->iosurf_slots[item.pool_idx];
 
+      bool fprof = radv_ioaccel_frame_prof_enabled();
+      uint64_t fprof_bw0 = 0;
+      if (fprof) {
+         radv_ioaccel_prof_set_in_wsi_blit_wait(true);
+         fprof_bw0 = radv_ioaccel_prof_now_ns();
+      }
       uint64_t t_wf0 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
       VkResult res = disp->WaitForFences(vk_dev, 1, &slot->blit_fence, VK_TRUE,
                                          RADV_MACOS_WSI_FENCE_TIMEOUT_NS);
+      if (fprof) {
+         uint64_t fprof_bw_ns = radv_ioaccel_prof_now_ns() - fprof_bw0;
+         radv_ioaccel_prof_set_in_wsi_blit_wait(false);
+         radv_ioaccel_prof_record_wsi_blit_wait(fprof_bw_ns);
+      }
       uint64_t t_wf1 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
 
       /* In VK_PRESENT_MODE_FIFO_KHR, pace frame presentation to real display VBlank
@@ -644,8 +655,12 @@ present_thread_main(void *arg)
          pthread_mutex_lock(&sc->lock);
          bool skip_vsync = sc->present_thread_stop || sc->retired;
          pthread_mutex_unlock(&sc->lock);
-         if (!skip_vsync)
+         if (!skip_vsync) {
+            uint64_t fprof_vs0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
             sc->last_vblank_seq = wsi_vsync_wait_next(&sc->vsync, sc->last_vblank_seq);
+            if (fprof)
+               radv_ioaccel_prof_record_wsi_vsync_wait(radv_ioaccel_prof_now_ns() - fprof_vs0);
+         }
       }
 
       /* Release swapchain image slot immediately so AcquireNextImage can reuse it */
@@ -1549,6 +1564,11 @@ radv_CreateSwapchainKHR(VkDevice _device,
    }
    sc->present_thread_started = true;
 
+   if (radv_ioaccel_frame_prof_enabled()) {
+      radv_ioaccel_prof_record_swapchain(sc->sc_id, sc->extent.width, sc->extent.height,
+                                         sc->format, sc->present_mode, sc->image_count);
+   }
+
    *pSwapchain = radv_macos_swapchain_to_handle(sc);
    return VK_SUCCESS;
 
@@ -1608,6 +1628,8 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
       pthread_join(sc->present_thread, NULL);
       sc->present_thread_started = false;
    }
+   if (radv_ioaccel_frame_prof_enabled())
+      radv_ioaccel_prof_flush("swapchain_destroy");
    wsi_vsync_destroy(&sc->vsync);
 
    if (device->ws)
@@ -1677,6 +1699,8 @@ radv_AcquireNextImage2KHR(VkDevice _device, const VkAcquireNextImageInfoKHR *pAc
    if (geom_res != VK_SUCCESS && geom_res != VK_SUBOPTIMAL_KHR)
       return geom_res;
 
+   bool fprof = radv_ioaccel_frame_prof_enabled();
+   uint64_t fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
    uint64_t t_acq0 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
    pthread_mutex_lock(&sc->lock);
    if (sc->retired || sc->present_thread_stop) {
@@ -1733,6 +1757,8 @@ radv_AcquireNextImage2KHR(VkDevice _device, const VkAcquireNextImageInfoKHR *pAc
       }
       if (img->completed_seq < img->submitted_seq) {
          pthread_mutex_unlock(&sc->lock);
+         if (fprof)
+            radv_ioaccel_prof_record_wsi_acq(radv_ioaccel_prof_now_ns() - fprof_t0);
          return VK_TIMEOUT;
       }
    }
@@ -1774,6 +1800,8 @@ radv_AcquireNextImage2KHR(VkDevice _device, const VkAcquireNextImageInfoKHR *pAc
             return r;
       }
    }
+   if (fprof)
+      radv_ioaccel_prof_record_wsi_acq(radv_ioaccel_prof_now_ns() - fprof_t0);
    return geom_res;
 }
 
@@ -1833,6 +1861,8 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          continue;
       }
 
+      bool fprof = radv_ioaccel_frame_prof_enabled();
+      uint64_t fprof_p0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
       uint64_t t_sub0 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
 
       /* 1. Pick a free zero-copy IOSurface pool slot (!in_flight && !IOSurfaceIsInUse
@@ -1949,6 +1979,13 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
          sc->perf_present_submit_ms += (double)(t_sub1 - t_sub0) / 1e6;
       pthread_cond_signal(&sc->present_q_cond);
       pthread_mutex_unlock(&sc->lock);
+      if (fprof) {
+         uint64_t fprof_p1 = radv_ioaccel_prof_now_ns();
+         radv_ioaccel_prof_on_present(device->ws ? radv_ioaccel_winsys(device->ws) : NULL,
+                                      sc->sc_id, sc->extent.width, sc->extent.height,
+                                      sc->format, sc->present_mode, sc->image_count,
+                                      fprof_p1 - fprof_p0, fprof_p1);
+      }
 
       if (pPresentInfo->pResults)
          pPresentInfo->pResults[s] = geom_res;
