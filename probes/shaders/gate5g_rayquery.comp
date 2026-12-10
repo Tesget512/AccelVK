@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_ray_query : require
+// SPDX-License-Identifier: GPL-3.0-only
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, std430) buffer ResultBuf {
+    vec4 results[];
+};
+
+layout(push_constant) uniform PushConsts {
+    vec4 origins[4];
+    vec4 dirs[4];
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= 4u) return;
+
+    vec3 origin = pc.origins[idx].xyz;
+    vec3 dir = normalize(pc.dirs[idx].xyz);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xFF, origin, 0.001, dir, 100.0);
+    while (rayQueryProceedEXT(rq)) {
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        float t = rayQueryGetIntersectionTEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        results[idx] = vec4(1.0, t, bary.x, bary.y);
+    } else {
+        results[idx] = vec4(0.0, -1.0, 0.0, 0.0);
+    }
+}

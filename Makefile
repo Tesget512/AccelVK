@@ -13,10 +13,11 @@ GATE3B_BIN := $(BUILD_DIR)/gate3b_vk_compute_smoke
 GATE4A_BIN := $(BUILD_DIR)/gate4a_vk_triangle_offscreen
 GATE4B_BIN := $(BUILD_DIR)/gate4b_vk_window_triangle
 GATE5F_BIN := $(BUILD_DIR)/gate5f_fl12_features_smoke
+GATE5G_BIN := $(BUILD_DIR)/gate5g_rt_smoke
 
 .PHONY: all radv release clean
 
-all: $(GATE1_BIN) $(GATE2_BIN) $(GATE3A_BIN) $(GATE3B_BIN) $(GATE4A_BIN) $(GATE4B_BIN) $(GATE5F_BIN)
+all: $(GATE1_BIN) $(GATE2_BIN) $(GATE3A_BIN) $(GATE3B_BIN) $(GATE4A_BIN) $(GATE4B_BIN) $(GATE5F_BIN) $(GATE5G_BIN)
 
 radv:
 	./scripts/build_radv_macos.sh
@@ -43,6 +44,9 @@ $(GATE4B_BIN): probes/gate4b_vk_window_triangle.m probes/shaders/gate4b_rot_tri_
 	$(CC) -O2 -Wall -Wextra -Werror -fobjc-arc -isysroot $(SDKROOT) -Ithird_party/mesa/include $< -o $@ $(LDFLAGS) -framework Cocoa -framework QuartzCore
 
 $(GATE5F_BIN): probes/gate5f_fl12_features_smoke.c probes/shaders/gate5f_consrast_vert_spv.h probes/shaders/gate5f_solid_frag_spv.h probes/shaders/gate5f_fullquad_vert_spv.h probes/shaders/gate5f_rov_frag_spv.h probes/shaders/gate5f_vrs_vert_spv.h probes/shaders/gate5f_vrs_frag_spv.h probes/shaders/gate5f_mesh_mesh_spv.h probes/shaders/gate5f_mesh_frag_spv.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ibuild/vulkan-sdk/include $< -o $@ $(LDFLAGS) -Ldist/AccelVK-macos-x86_64 -Lbuild/vulkan-loader/loader -lvulkan.1
+
+$(GATE5G_BIN): probes/gate5g_rt_smoke.c probes/shaders/gate5g_rayquery_comp_spv.h probes/shaders/gate5g_rt_rgen_spv.h probes/shaders/gate5g_rt_rmiss_spv.h probes/shaders/gate5g_rt_rchit_spv.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ibuild/vulkan-sdk/include $< -o $@ $(LDFLAGS) -Ldist/AccelVK-macos-x86_64 -Lbuild/vulkan-loader/loader -lvulkan.1
 
 $(BUILD_DIR):
