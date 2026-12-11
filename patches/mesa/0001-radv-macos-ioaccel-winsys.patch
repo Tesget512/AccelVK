@@ -303,6 +303,26 @@ index 07782b0..913929d 100644
  if with_amdgpu_virtio
    c_args += ['-DHAVE_AMDGPU_VIRTIO', '-DENABLE_DRM_AMDGPU']
    amd_common_files += files(
+diff --git a/src/amd/compiler/aco_lower_to_hw_instr.cpp b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+index ac9d3f1..d060129 100644
+--- a/src/amd/compiler/aco_lower_to_hw_instr.cpp
++++ b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+@@ -2270,7 +2270,15 @@ hw_init_scratch(Builder& bld, Definition def, Operand scratch_addr, Operand scra
+    /* Since we know what the high 16 bits of scratch_hi is, we can set all the high 16
+     * bits in the same instruction that we add the carry.
+     */
++#ifdef __APPLE__
++   /* macOS AMDRadeonX6000 GPUVM allocates all user VAs in the lower half (< 1 TiB,
++    * bits [63:48] == 0x0000). Clear SWIZZLE_ENABLE (bit 31) via 0x80000000u while
++    * preserving the carry from s_add_u32 so HW_REG_FLAT_SCR_HI stays canonical.
++    */
++   Operand hi_add = Operand::c32(0x00000000u - S_008F04_SWIZZLE_ENABLE_GFX6(1));
++#else
+    Operand hi_add = Operand::c32(0xffff0000 - S_008F04_SWIZZLE_ENABLE_GFX6(1));
++#endif
+    Operand scratch_addr_lo(scratch_addr.physReg(), s1);
+    Operand scratch_addr_hi(scratch_addr_lo.physReg().advance(4), s1);
+ 
 diff --git a/src/amd/meson.build b/src/amd/meson.build
 index bc59e7a..53d5346 100644
 --- a/src/amd/meson.build
@@ -862,7 +882,7 @@ index f5a9aad..3781b2e 100644
  
     if (RADV_DEBUG(instance, STARTUP))
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 2128ce1..494e8cb 100644
+index 2128ce1..edbb1e2 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -34,8 +34,11 @@
@@ -984,7 +1004,7 @@ index 2128ce1..494e8cb 100644
 + * serialized shader cache layout on the same Mesa commit; upstream Mesa
 + * upgrades automatically invalidate via PACKAGE_VERSION / MESA_GIT_SHA1.
 + */
-+#define ACCELVK_RADV_ACO_CACHE_ABI_VERSION 2u
++#define ACCELVK_RADV_ACO_CACHE_ABI_VERSION 3u
 +#endif
 +
  static int
