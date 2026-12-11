@@ -2,7 +2,7 @@
 
 > **审计性质**：100% 纯只读静态逆向与能力审计（零系统修改、零内核探测、零仓库改动）  
 > **审计日期**：2026-12-09  
-> **AccelVK 基线**：`/Users/tesget/Documents/AccelVK`（commit `fe09299`，`src/winsys_ioaccel/radv_ioaccel_winsys.c:1637` `info->has_sparse = false`）  
+> **AccelVK 基线**：commit `fe09299`（`src/winsys_ioaccel/radv_ioaccel_winsys.c:1637` `info->has_sparse = false`）  
 > **原始产物目录**：`/tmp/accelvk_sparse_audit/`
 
 ---
