@@ -19,7 +19,7 @@ Vulkan 1.4 应用 / Windows DX12 游戏（Wine + vkd3d-proton 3.2）
                           ▼
        AccelVK ICD（libvulkan_radeon.dylib — Mesa RADV + ACO）
          ├── src/winsys_ioaccel/   （PM4 / SDMA / 4 MiB Slab / MTLEvent Timeline）
-         └── src/wsi_macos/        （零拷贝 IOSurface + CALayer + KHR_present_wait）
+         └── src/wsi_macos/        （零拷贝 IOSurface + 持久化 CALayer + maintenance1/present_wait）
                           │
                           ▼  （PrivateFramework IOAccelerator — 零 Metal.framework）
                macOS AMDRadeonX6000.kext（系统原版内核驱动）
@@ -57,6 +57,11 @@ Vulkan 1.4 应用 / Windows DX12 游戏（Wine + vkd3d-proton 3.2）
 | **vkd3d-proton DX12 一致性套件（Gate 5A 6/6）** | **6/6 全部通过（0 失败）** | 累计 `16,777,926` 条断言（覆盖 Fence、RenderPass、MSAA Resolve、InstanceID DXIL、SM 6.6 HelperLane、FP16 舍入） |
 | **DX12 `hello_triangle.exe`（120 / 10,000 帧）** | **1,687.9 / 2,090.3 fps** | 零拷贝 `IOSurface` WSI + `VK_KHR_present_wait`（实证 `Ensure maximum latency of 3 frames with KHR_present_wait`） |
 | **《黑神话：悟空》性能测试工具（完整 2 分钟 3D）** | **平均 42 FPS**（最高 83 / 最低 14 / 95% 帧率 34 FPS） | `2048×1152` 高画质、FSR 93、开启帧生成、DX12、DCC 开启、`dmashaders` 私有显存开启，桌面 UI 零色块，`recoveryCount: 0 -> 0` |
+| **原生硬件光追（Vulkan RT & DXR 1.1）** | **GFX10.3+ 默认开启** | macOS GFX10.3+（RDNA 2）默认启用原生硬件 BVH 指令（`image_bvh64_intersect_ray`），支持 Vulkan RT（`VK_KHR_ray_query` / `VK_KHR_ray_tracing_pipeline`）与 DXR 1.1（vkd3d-proton `RaytracingTier 1.1`）；实测覆盖 Compute、Fragment 阶段及 GravityMark Vulkan/D3D12 RT（`720p 50k` / `1080p 200k`），`recoveryCount: 0 -> 0` |
+
+**近期关键 WSI 与编译器修复**：
+- **无闪烁 WSI（`maintenance1` + 持久化 `CALayer`）**：实现 `VK_KHR/EXT_surface_maintenance1` 与 `VK_KHR/EXT_swapchain_maintenance1`，并在 Swapchain 重建间维持持久化单 Surface `CALayer`，支持 `FIFO`/`IMMEDIATE` 原地切换并消除重建黑闪。
+- **ACO `FLAT_SCR_HI` 下半区 GPUVA 修复**：修正 macOS 下 ACO `hw_init_scratch()` 的 `FLAT_SCR_HI` 加数，在清除 `SWIZZLE_ENABLE` 的同时保持高 16 位为 `0` 以匹配 macOS 下半区规范 GPUVA（`< 1 TiB`）。
 
 ---
 
@@ -164,6 +169,8 @@ export ACCELVK_INFO_LOG=1
 | `ACCELVK_GPU_INDEX` | 未设置（枚举全部） | 在多卡 / eGPU 系统中仅暴露索引为 `N`（`0, 1, ...`）的 AMD 显卡 |
 | `ACCELVK_INFO_LOG` | `0` | 设为 `1` 在启动时打印探测到的 PCI ID、架构代际、CU/TCC/RB 拓扑、`GB_ADDR_CONFIG` 与 `address32_hi` |
 | `ACCELVK_NO_DMASHADERS` | `0` | 设为 `1` 将 RADV 着色器缓冲区保留在 GTT 而非私有 VRAM（macOS 默认开启私有 VRAM） |
+| `ACCELVK_DISABLE_RT` | `0` | 设为 `1` 关闭 macOS Vulkan 光追扩展（GFX10.3+ 原生硬件光追默认开启） |
+| `ACCELVK_SW_RT` | `0` | 设为 `1`（或设置 `RADV_EXPERIMENTAL=emulate_rt`）回退至软件 BVH 遍历，替代硬件 `image_bvh64_intersect_ray` |
 | `ACCELVK_WSI_STATS` | `0` | 设为 `1` 输出 1 Hz WSI 呈现帧率与 Swapchain 生命周期统计 |
 | `ACCELVK_PERF_STATS` | `0` | 设为 `1` 输出每 2 秒 Winsys（`submits/s`、`empty_submits/s`、`avg_rsrc`、`cq_submit_ms`）与 WSI 延迟遥测 |
 | `ACCELVK_WSI_DUMP_DIR` | 未设置 | 可选无损 BGRA 原始帧导出目录（配合 `ACCELVK_WSI_DUMP_COUNT`、`ACCELVK_WSI_DUMP_STRIDE`、`ACCELVK_WSI_DUMP_TRIGGER`） |

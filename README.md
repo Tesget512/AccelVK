@@ -19,7 +19,7 @@ Vulkan 1.4 App  /  Windows DX12 Game (Wine + vkd3d-proton 3.2)
                           ▼
        AccelVK ICD (libvulkan_radeon.dylib — Mesa RADV + ACO)
          ├── src/winsys_ioaccel/   (PM4 / SDMA / 4 MiB Slab / MTLEvent Timeline)
-         └── src/wsi_macos/        (Zero-copy IOSurface + CALayer + KHR_present_wait)
+         └── src/wsi_macos/        (Zero-copy IOSurface + persistent CALayer + maintenance1/present_wait)
                           │
                           ▼  (PrivateFramework IOAccelerator — ZERO Metal.framework)
                macOS AMDRadeonX6000.kext (Stock Kernel Driver)
@@ -57,6 +57,11 @@ Testbed: Intel Core i5-13490F, 16 GB RAM, AMD Radeon RX 6750 GRE 12GB (`CHIP_NAV
 | **vkd3d-proton DX12 Conformance (Gate 5A 6/6)** | **6/6 PASS (0 failures)** | `16,777,926` assertions (`test_create_fence`, `test_renderpass_rendering`, `test_multisample_resolve_strongly_typed`, `test_instance_id_dxil`, `test_shader_sm66_is_helper_lane`, `test_fp16_rounding_behavior_legacy`) |
 | **DX12 `hello_triangle.exe` (120 / 10,000 frames)** | **1,687.9 / 2,090.3 fps** | WSI zero-copy `IOSurface` + `VK_KHR_present_wait` (`Ensure maximum latency of 3 frames with KHR_present_wait`) |
 | **Black Myth: Wukong Benchmark Tool (2-min 3D)** | **Average 42 FPS** (Max 83 / Min 14 / Low 5th 34 FPS) | `2048×1152` High preset, FSR 93, Frame Generation On, DX12 On, DCC On, `dmashaders` Private VRAM On, zero desktop UI artifacts, `recoveryCount: 0 -> 0` |
+| **Hardware Ray Tracing (Vulkan RT & DXR 1.1)** | **Enabled by Default (GFX10.3+)** | Native RDNA2 hardware BVH (`image_bvh64_intersect_ray`) supporting `VK_KHR_ray_query` / `VK_KHR_ray_tracing_pipeline` and `vkd3d-proton` DXR 1.1 (`RaytracingTier 1.1`); verified on Compute & Fragment stages and GravityMark Vulkan/D3D12 RT (`720p 50k` / `1080p 200k`), `recoveryCount: 0 -> 0` |
+
+**Recent WSI & Compiler Highlights**:
+- **Flicker-Free WSI (`maintenance1` + Persistent `CALayer`)**: Implements `VK_KHR/EXT_surface_maintenance1` and `VK_KHR/EXT_swapchain_maintenance1` alongside a persistent per-surface `CALayer` across swapchain recreations, allowing in-place `FIFO`/`IMMEDIATE` mode switches without black-flash blanking.
+- **macOS Lower-Half Canonical `FLAT_SCR_HI`**: ACO `hw_init_scratch()` clears `SWIZZLE_ENABLE` while keeping bits `[63:48]` zeroed for macOS lower-half canonical GPUVAs (`< 1 TiB`), ensuring scratch-heavy Compute/Fragment shaders execute cleanly.
 
 ---
 
@@ -164,6 +169,8 @@ export ACCELVK_INFO_LOG=1
 | `ACCELVK_GPU_INDEX` | unset (all) | Expose only AMD GPU index `N` (`0, 1, ...`) on multi-GPU / eGPU systems |
 | `ACCELVK_INFO_LOG` | `0` | Set `1` to log probed PCI ID, architecture, CU/TCC/RB topology, `GB_ADDR_CONFIG`, and `address32_hi` |
 | `ACCELVK_NO_DMASHADERS` | `0` | Set `1` to keep RADV shader arenas in GTT instead of Private VRAM (enabled by default on macOS) |
+| `ACCELVK_DISABLE_RT` | `0` | Set `1` to disable Vulkan ray tracing extensions on macOS (native GFX10.3+ hardware RT is enabled by default) |
+| `ACCELVK_SW_RT` | `0` | Set `1` (or set `RADV_EXPERIMENTAL=emulate_rt`) to fall back to software BVH traversal instead of hardware `image_bvh64_intersect_ray` |
 | `ACCELVK_WSI_STATS` | `0` | Set `1` to print 1 Hz WSI presentation FPS and swapchain lifecycle summaries |
 | `ACCELVK_PERF_STATS` | `0` | Set `1` to print 2-second Winsys (`submits/s`, `empty_submits/s`, `avg_rsrc`, `cq_submit_ms`) & WSI latency telemetry |
 | `ACCELVK_WSI_DUMP_DIR` | unset | Optional directory for lossless raw BGRA frame captures (`ACCELVK_WSI_DUMP_COUNT`, `ACCELVK_WSI_DUMP_STRIDE`, `ACCELVK_WSI_DUMP_TRIGGER`) |
