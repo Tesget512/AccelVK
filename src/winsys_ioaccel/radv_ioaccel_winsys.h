@@ -255,6 +255,9 @@ struct radv_ioaccel_bo {
    uint8_t cache_class;
    uint8_t cache_bucket;
    bool in_bo_cache;
+   bool in_slab_cache;
+   bool kernel_resident; /* true once included in a succeeded cq_submit ResourceGroup */
+   uint64_t bo_gen;
    uint8_t vma_heap_id;
    uint64_t vma_addr;
    uint64_t vma_size;
@@ -327,6 +330,7 @@ struct radv_ioaccel_winsys {
    struct list_head bo_list;
    uint32_t bo_count;
    atomic_uint_fast32_t bo_count_atomic;
+   atomic_uint_fast32_t unsubmitted_bo_count;
    uint64_t bo_list_gen;
 
    /* Cached flat snapshot of all live parent BOs (rebuilt under bo_list_mtx only when bo_list_gen changes) */
@@ -364,6 +368,7 @@ struct radv_ioaccel_winsys {
    atomic_uint_fast64_t allocated_vram_vis;
    atomic_uint_fast64_t allocated_gtt;
    atomic_uint_fast64_t cached_vram;
+   atomic_uint_fast64_t cached_vram_vis;
    atomic_uint_fast64_t cached_gtt;
 
    atomic_bool device_lost;
@@ -499,6 +504,7 @@ uint32_t radv_ioaccel_get_max_gfx_inflight(void);
 bool radv_ioaccel_ctx_ensure_cq(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip);
 struct radv_ioaccel_submit_payload *radv_ioaccel_payload_acquire(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_payload_release(struct radv_ioaccel_winsys *ws, struct radv_ioaccel_submit_payload *p);
+void radv_ioaccel_winsys_mark_bos_resident(struct radv_ioaccel_winsys *ws, uint64_t submitted_gen);
 
 VkResult radv_ioaccel_winsys_import_iosurface(struct radeon_winsys *_ws,
                                               uint32_t iosurface_id,

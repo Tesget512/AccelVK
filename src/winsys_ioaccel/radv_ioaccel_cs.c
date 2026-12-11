@@ -760,6 +760,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    }
    uint32_t rsrc_count = scratch->rsrc_count;
    uint32_t num_groups = scratch->num_groups;
+   uint64_t submitted_bo_gen = scratch->cached_bo_gen;
    pthread_mutex_unlock(&ws->bo_list_mtx);
    uint64_t t_snap1 = perf ? cs_mono_ns() : 0;
 
@@ -1029,6 +1030,8 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    uint64_t t_cq1 = perf ? cs_mono_ns() : 0;
    atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
    pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
+   if (kr == kIOReturnSuccess)
+      radv_ioaccel_winsys_mark_bos_resident(ws, submitted_bo_gen);
    if (fprof)
       radv_ioaccel_prof_record_submit(radv_ioaccel_prof_now_ns() - fprof_t0, fprof_bp_ns);
    for (uint32_t i = 0; i < cpu_sig_count; i++) {
