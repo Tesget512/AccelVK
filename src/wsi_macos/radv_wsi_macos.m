@@ -53,10 +53,19 @@
 #define RADV_MACOS_WSI_PRESENT_Q_CAP  16u
 #define RADV_MACOS_WSI_FENCE_TIMEOUT_NS (5ULL * 1000000000ULL)
 
+struct radv_macos_surface_state {
+   atomic_int refcount;
+   pthread_mutex_t mtx;
+   CALayer *content_layer;
+   uint64_t active_sc_gen;
+   bool destroyed;
+};
+
 struct radv_macos_surface {
    /* Must be first member for Khronos Vulkan Loader ICD compatibility */
    VkIcdSurfaceMetal icd;
    CALayer *layer;
+   struct radv_macos_surface_state *state;
 };
 
 struct radv_macos_iosurf_slot {
@@ -82,12 +91,19 @@ struct radv_macos_present_item {
    uint64_t seq;
    uint64_t present_id;
    uint64_t submit_ns;
+   VkPresentModeKHR present_mode;
+   VkFence present_fence;
 };
 
 struct radv_macos_present_box {
    atomic_int refcount;
    pthread_mutex_t mtx;
    IOSurfaceRef pending_surf;
+   IOSurfaceRef displayed_surf;
+   struct radv_macos_surface_state *surf_state;
+   uint64_t sc_gen;
+   bool opaque;
+   bool wants_edr;
    bool scheduled;
    bool destroyed;
 };
@@ -127,12 +143,9 @@ wsi_display_link_cb(CVDisplayLinkRef displayLink,
 }
 
 static void
-wsi_vsync_init(struct radv_macos_vsync *vs, bool enable_fifo)
+wsi_vsync_ensure_started(struct radv_macos_vsync *vs)
 {
-   memset(vs, 0, sizeof(*vs));
-   pthread_mutex_init(&vs->mtx, NULL);
-   pthread_cond_init(&vs->cond, NULL);
-   if (!enable_fifo)
+   if (vs->active || vs->link || vs->stopped)
       return;
 
    CVDisplayLinkRef dl = NULL;
@@ -145,6 +158,16 @@ wsi_vsync_init(struct radv_macos_vsync *vs, bool enable_fifo)
          CVDisplayLinkRelease(dl);
       }
    }
+}
+
+static void
+wsi_vsync_init(struct radv_macos_vsync *vs, bool enable_fifo)
+{
+   memset(vs, 0, sizeof(*vs));
+   pthread_mutex_init(&vs->mtx, NULL);
+   pthread_cond_init(&vs->cond, NULL);
+   if (enable_fifo)
+      wsi_vsync_ensure_started(vs);
 }
 
 static void
@@ -173,14 +196,45 @@ wsi_vsync_destroy(struct radv_macos_vsync *vs)
 #pragma clang diagnostic pop
 
 static struct radv_macos_present_box *
-present_box_create(void)
+present_box_create(struct radv_macos_surface_state *surf_state, uint64_t sc_gen,
+                   bool opaque, bool wants_edr)
 {
    struct radv_macos_present_box *b = calloc(1, sizeof(*b));
    if (!b)
       return NULL;
    atomic_init(&b->refcount, 1);
    pthread_mutex_init(&b->mtx, NULL);
+   b->surf_state = surf_state;
+   if (surf_state)
+      atomic_fetch_add(&surf_state->refcount, 1);
+   b->sc_gen = sc_gen;
+   b->opaque = opaque;
+   b->wants_edr = wants_edr;
    return b;
+}
+
+static struct radv_macos_surface_state *
+surface_state_create(void)
+{
+   struct radv_macos_surface_state *st = calloc(1, sizeof(*st));
+   if (!st)
+      return NULL;
+   atomic_init(&st->refcount, 1);
+   pthread_mutex_init(&st->mtx, NULL);
+   return st;
+}
+
+static void
+surface_state_unref(struct radv_macos_surface_state *st)
+{
+   if (!st)
+      return;
+   if (atomic_fetch_sub(&st->refcount, 1) == 1) {
+      if (st->content_layer)
+         CFRelease((CFTypeRef)st->content_layer);
+      pthread_mutex_destroy(&st->mtx);
+      free(st);
+   }
 }
 
 static void
@@ -191,6 +245,9 @@ present_box_unref(struct radv_macos_present_box *b)
    if (atomic_fetch_sub(&b->refcount, 1) == 1) {
       if (b->pending_surf)
          CFRelease(b->pending_surf);
+      if (b->displayed_surf)
+         CFRelease(b->displayed_surf);
+      surface_state_unref(b->surf_state);
       pthread_mutex_destroy(&b->mtx);
       free(b);
    }
@@ -200,6 +257,8 @@ struct radv_macos_swapchain {
    struct vk_object_base base;
    struct radv_device *device;
    struct radv_macos_surface *surface;
+   struct radv_macos_surface_state *surf_state;
+   uint64_t sc_gen;
    CALayer *parent_layer;
    CALayer *content_layer;
    pthread_mutex_t lock;
@@ -227,7 +286,6 @@ struct radv_macos_swapchain {
    uint32_t next_acquire_idx;
    bool use_direct_copy;
    bool retired;
-   bool content_layer_detached;
    struct radv_macos_swapchain_image images[RADV_MACOS_WSI_MAX_IMAGES];
    struct radv_macos_iosurf_slot iosurf_slots[RADV_MACOS_WSI_IOSURFACE_POOL];
    uint32_t iosurface_pool_count;
@@ -526,6 +584,59 @@ wsi_check_swapchain_geometry(struct radv_macos_swapchain *sc)
 }
 
 static void
+apply_layer_present_on_main(CALayer *parent, CALayer *sub,
+                            struct radv_macos_present_box *box,
+                            IOSurfaceRef to_show)
+{
+   struct radv_macos_surface_state *st = box->surf_state;
+   bool is_current = true;
+   if (st) {
+      pthread_mutex_lock(&st->mtx);
+      is_current = (!st->destroyed && st->active_sc_gen == box->sc_gen);
+      pthread_mutex_unlock(&st->mtx);
+   }
+   if (!is_current) {
+      CFRelease(to_show);
+      return;
+   }
+
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
+   if (sub.superlayer != parent)
+      [parent addSublayer:sub];
+   BOOL want_opaque = box->opaque ? YES : NO;
+   if (sub.opaque != want_opaque)
+      sub.opaque = want_opaque;
+   SEL edr_sel = NSSelectorFromString(@"setWantsExtendedDynamicRangeContent:");
+   if ([sub respondsToSelector:edr_sel])
+      [sub setValue:(box->wants_edr ? @YES : @NO) forKey:@"wantsExtendedDynamicRangeContent"];
+   CGRect pb = parent.bounds;
+   if (!CGRectEqualToRect(sub.frame, pb))
+      sub.frame = pb;
+   CGFloat ps = parent.contentsScale;
+   if (ps > 0.0 && fabs(sub.contentsScale - ps) > 0.01)
+      sub.contentsScale = ps;
+   sub.contents = (id)to_show;
+   [CATransaction commit];
+
+   IOSurfaceRef old_displayed = NULL;
+   pthread_mutex_lock(&box->mtx);
+   if (!box->destroyed) {
+      if (box->displayed_surf != to_show) {
+         old_displayed = box->displayed_surf;
+         box->displayed_surf = to_show;
+         to_show = NULL;
+      }
+   }
+   pthread_mutex_unlock(&box->mtx);
+
+   if (old_displayed)
+      CFRelease(old_displayed);
+   if (to_show)
+      CFRelease(to_show);
+}
+
+static void
 schedule_layer_present(struct radv_macos_swapchain *sc, IOSurfaceRef target_surf)
 {
    @autoreleasepool {
@@ -541,16 +652,8 @@ schedule_layer_present(struct radv_macos_swapchain *sc, IOSurfaceRef target_surf
          destroyed = box->destroyed;
          pthread_mutex_unlock(&box->mtx);
          if (!destroyed) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            CGRect pb = parent.bounds;
-            if (!CGRectEqualToRect(sub.frame, pb))
-               sub.frame = pb;
-            CGFloat ps = parent.contentsScale;
-            if (ps > 0.0 && fabs(sub.contentsScale - ps) > 0.01)
-               sub.contentsScale = ps;
-            sub.contents = (id)target_surf;
-            [CATransaction commit];
+            CFRetain(target_surf);
+            apply_layer_present_on_main(parent, sub, box, target_surf);
          }
          return;
       }
@@ -583,19 +686,8 @@ schedule_layer_present(struct radv_macos_swapchain *sc, IOSurfaceRef target_surf
             }
             pthread_mutex_unlock(&box->mtx);
 
-            if (to_show) {
-               [CATransaction begin];
-               [CATransaction setDisableActions:YES];
-               CGRect pb = parent.bounds;
-               if (!CGRectEqualToRect(sub.frame, pb))
-                  sub.frame = pb;
-               CGFloat ps = parent.contentsScale;
-               if (ps > 0.0 && fabs(sub.contentsScale - ps) > 0.01)
-                  sub.contentsScale = ps;
-               sub.contents = (id)to_show;
-               [CATransaction commit];
-               CFRelease(to_show);
-            }
+            if (to_show)
+               apply_layer_present_on_main(parent, sub, box, to_show);
             CFRelease((CFTypeRef)parent);
             CFRelease((CFTypeRef)sub);
             present_box_unref(box);
@@ -646,16 +738,30 @@ present_thread_main(void *arg)
       }
       uint64_t t_wf1 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
 
+      /* Signal VK_KHR_swapchain_maintenance1 / VK_EXT_swapchain_maintenance1 present fence
+       * as soon as the GPU blit (and all client wait semaphores) have completed.
+       */
+      if (item.present_fence != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(vk_fence, pfence, item.present_fence);
+         struct vk_sync *psync = vk_fence_get_active_sync(pfence);
+         if (psync) {
+            VkResult pf_res = vk_sync_signal(&device->vk, psync, 0);
+            if (pf_res != VK_SUCCESS && res == VK_SUCCESS)
+               res = pf_res;
+         }
+      }
+
       /* In VK_PRESENT_MODE_FIFO_KHR, pace frame presentation to real display VBlank
        * (CVDisplayLink callback runs on its own lock, never holding sc->lock).
        * Wait BEFORE releasing completed_seq / completed_present_id so FIFO frames never
        * drop at box->pending_surf and AcquireNextImage/WaitForPresent align with VBlank.
        */
-      if (sc->present_mode == VK_PRESENT_MODE_FIFO_KHR && res == VK_SUCCESS) {
+      if (item.present_mode == VK_PRESENT_MODE_FIFO_KHR && res == VK_SUCCESS) {
          pthread_mutex_lock(&sc->lock);
          bool skip_vsync = sc->present_thread_stop || sc->retired;
          pthread_mutex_unlock(&sc->lock);
          if (!skip_vsync) {
+            wsi_vsync_ensure_started(&sc->vsync);
             uint64_t fprof_vs0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
             sc->last_vblank_seq = wsi_vsync_wait_next(&sc->vsync, sc->last_vblank_seq);
             if (fprof)
@@ -804,9 +910,38 @@ radv_CreateMetalSurfaceEXT(VkInstance _instance,
    surf->icd.pLayer = pCreateInfo->pLayer;
    surf->layer = (CALayer *)pCreateInfo->pLayer;
    CFRetain((CFTypeRef)surf->layer);
+   surf->state = surface_state_create();
+   if (!surf->state) {
+      CFRelease((CFTypeRef)surf->layer);
+      vk_free2(&instance->vk.alloc, pAllocator, surf);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
 
    *pSurface = VkIcdSurfaceBase_to_handle(&surf->icd.base);
    return VK_SUCCESS;
+}
+
+static void
+detach_content_layer(CALayer *sub)
+{
+   if (!sub)
+      return;
+   @autoreleasepool {
+      CFRetain((CFTypeRef)sub);
+      void (^detach_blk)(void) = ^{
+         [CATransaction begin];
+         [CATransaction setDisableActions:YES];
+         sub.contents = nil;
+         [sub removeFromSuperlayer];
+         [CATransaction commit];
+         CFRelease((CFTypeRef)sub);
+      };
+      if ([NSThread isMainThread]) {
+         detach_blk();
+      } else {
+         dispatch_async(dispatch_get_main_queue(), detach_blk);
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -818,6 +953,20 @@ radv_DestroySurfaceKHR(VkInstance _instance, VkSurfaceKHR _surface,
       return;
 
    struct radv_macos_surface *surf = (struct radv_macos_surface *)VkIcdSurfaceBase_from_handle(_surface);
+   if (surf->state) {
+      CALayer *sub = nil;
+      pthread_mutex_lock(&surf->state->mtx);
+      surf->state->destroyed = true;
+      sub = surf->state->content_layer;
+      surf->state->content_layer = nil;
+      pthread_mutex_unlock(&surf->state->mtx);
+      if (sub) {
+         detach_content_layer(sub);
+         CFRelease((CFTypeRef)sub);
+      }
+      surface_state_unref(surf->state);
+      surf->state = NULL;
+   }
    if (surf->layer)
       CFRelease((CFTypeRef)surf->layer);
    vk_free2(&instance->vk.alloc, pAllocator, surf);
@@ -884,6 +1033,12 @@ radv_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 }
 
+static const VkPresentModeKHR kMacOSPresentModes[] = {
+   VK_PRESENT_MODE_FIFO_KHR,
+   VK_PRESENT_MODE_IMMEDIATE_KHR,
+   VK_PRESENT_MODE_MAILBOX_KHR,
+};
+
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice,
                                               const VkPhysicalDeviceSurfaceInfo2KHR *pSurfaceInfo,
@@ -893,6 +1048,52 @@ radv_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice,
    struct radv_macos_surface *surf =
       (struct radv_macos_surface *)VkIcdSurfaceBase_from_handle(pSurfaceInfo->surface);
    fill_surface_caps(pdev, surf, &pSurfaceCapabilities->surfaceCapabilities);
+
+   const VkSurfacePresentModeKHR *present_mode =
+      vk_find_struct_const(pSurfaceInfo->pNext, SURFACE_PRESENT_MODE_KHR);
+
+   vk_foreach_struct(sType, ext, pSurfaceCapabilities->pNext) {
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR: {
+         VkSurfaceProtectedCapabilitiesKHR *prot = ext;
+         prot->supportsProtected = VK_FALSE;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR: {
+         VkSurfacePresentScalingCapabilitiesKHR *scaling = ext;
+         scaling->supportedPresentScaling = 0;
+         scaling->supportedPresentGravityX = 0;
+         scaling->supportedPresentGravityY = 0;
+         scaling->minScaledImageExtent = pSurfaceCapabilities->surfaceCapabilities.minImageExtent;
+         scaling->maxScaledImageExtent = pSurfaceCapabilities->surfaceCapabilities.maxImageExtent;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
+         /* All supported macOS WSI present modes share the same IOSurface pool
+          * and can switch dynamically in-place without recreating the swapchain.
+          */
+         VkSurfacePresentModeCompatibilityKHR *compat = ext;
+         if (!compat->pPresentModes) {
+            compat->presentModeCount = ARRAY_SIZE(kMacOSPresentModes);
+         } else {
+            uint32_t cap = compat->presentModeCount;
+            uint32_t written = 0;
+            if (present_mode && cap > 0) {
+               compat->pPresentModes[written++] = present_mode->presentMode;
+            }
+            for (unsigned i = 0; i < ARRAY_SIZE(kMacOSPresentModes) && written < cap; i++) {
+               if (present_mode && kMacOSPresentModes[i] == present_mode->presentMode)
+                  continue;
+               compat->pPresentModes[written++] = kMacOSPresentModes[i];
+            }
+            compat->presentModeCount = written;
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
    return VK_SUCCESS;
 }
 
@@ -957,12 +1158,6 @@ radv_GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalDevice,
    }
    return vk_outarray_status(&out);
 }
-
-static const VkPresentModeKHR kMacOSPresentModes[] = {
-   VK_PRESENT_MODE_FIFO_KHR,
-   VK_PRESENT_MODE_IMMEDIATE_KHR,
-   VK_PRESENT_MODE_MAILBOX_KHR,
-};
 
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice,
@@ -1043,29 +1238,6 @@ destroy_swapchain_image(struct radv_device *device, struct radv_macos_swapchain_
 }
 
 static void
-detach_content_layer(CALayer *sub)
-{
-   if (!sub)
-      return;
-   @autoreleasepool {
-      CFRetain((CFTypeRef)sub);
-      void (^detach_blk)(void) = ^{
-         [CATransaction begin];
-         [CATransaction setDisableActions:YES];
-         sub.contents = nil;
-         [sub removeFromSuperlayer];
-         [CATransaction commit];
-         CFRelease((CFTypeRef)sub);
-      };
-      if ([NSThread isMainThread]) {
-         detach_blk();
-      } else {
-         dispatch_async(dispatch_get_main_queue(), detach_blk);
-      }
-   }
-}
-
-static void
 retire_old_swapchain(struct radv_macos_swapchain *old_sc)
 {
    if (!old_sc)
@@ -1075,8 +1247,6 @@ retire_old_swapchain(struct radv_macos_swapchain *old_sc)
    pthread_mutex_lock(&old_sc->lock);
    old_sc->retired = true;
    old_sc->present_thread_stop = true;
-   bool need_detach = !old_sc->content_layer_detached;
-   old_sc->content_layer_detached = true;
    pthread_cond_broadcast(&old_sc->present_q_cond);
    pthread_cond_broadcast(&old_sc->seq_cond);
    pthread_cond_broadcast(&old_sc->pool_cond);
@@ -1090,10 +1260,12 @@ retire_old_swapchain(struct radv_macos_swapchain *old_sc)
          CFRelease(old_sc->present_box->pending_surf);
          old_sc->present_box->pending_surf = NULL;
       }
+      if (old_sc->present_box->displayed_surf) {
+         CFRelease(old_sc->present_box->displayed_surf);
+         old_sc->present_box->displayed_surf = NULL;
+      }
       pthread_mutex_unlock(&old_sc->present_box->mtx);
    }
-   if (need_detach && old_sc->content_layer)
-      detach_content_layer(old_sc->content_layer);
    if (old_sc->present_thread_started) {
       pthread_join(old_sc->present_thread, NULL);
       old_sc->present_thread_started = false;
@@ -1112,7 +1284,7 @@ radv_CreateSwapchainKHR(VkDevice _device,
 
    struct radv_macos_surface *surf =
       (struct radv_macos_surface *)VkIcdSurfaceBase_from_handle(pCreateInfo->surface);
-   if (!surf || !surf->layer)
+   if (!surf || !surf->layer || !surf->state)
       return VK_ERROR_SURFACE_LOST_KHR;
 
    if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
@@ -1127,6 +1299,8 @@ radv_CreateSwapchainKHR(VkDevice _device,
 
    sc->device = device;
    sc->surface = surf;
+   sc->surf_state = surf->state;
+   atomic_fetch_add(&sc->surf_state->refcount, 1);
    sc->parent_layer = surf->layer;
    CFRetain((CFTypeRef)sc->parent_layer);
    pthread_mutex_init(&sc->lock, NULL);
@@ -1134,17 +1308,6 @@ radv_CreateSwapchainKHR(VkDevice _device,
    pthread_cond_init(&sc->pool_cond, NULL);
    pthread_cond_init(&sc->present_q_cond, NULL);
    pthread_cond_init(&sc->present_id_cond, NULL);
-   sc->present_box = present_box_create();
-   if (!sc->present_box) {
-      CFRelease((CFTypeRef)sc->parent_layer);
-      pthread_cond_destroy(&sc->present_id_cond);
-      pthread_cond_destroy(&sc->present_q_cond);
-      pthread_cond_destroy(&sc->pool_cond);
-      pthread_cond_destroy(&sc->seq_cond);
-      pthread_mutex_destroy(&sc->lock);
-      vk_object_free(&device->vk, pAllocator, sc);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
 
    sc->format = pCreateInfo->imageFormat;
    sc->color_space = pCreateInfo->imageColorSpace;
@@ -1154,7 +1317,66 @@ radv_CreateSwapchainKHR(VkDevice _device,
    wsi_choose_iosurface_format(sc->format, sc->color_space,
                                &sc->linear_format, &sc->use_direct_copy,
                                &sc->iosurf_pixfmt, &sc->iosurf_bpe, &sc->wants_edr);
-   wsi_vsync_init(&sc->vsync, sc->present_mode == VK_PRESENT_MODE_FIFO_KHR);
+
+   /* Acquire or reuse the surface's persistent plain CALayer sublayer without
+    * attaching an empty opaque layer or clearing the previous swapchain's frame.
+    * Attachment to parent_layer happens atomically on the first completed present.
+    */
+   @autoreleasepool {
+      CALayer *parent = sc->parent_layer;
+      pthread_mutex_lock(&sc->surf_state->mtx);
+      sc->sc_gen = ++sc->surf_state->active_sc_gen;
+      if (!sc->surf_state->content_layer) {
+         CALayer *sub = [[CALayer alloc] init];
+         sub.opaque = (sc->composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? YES : NO;
+         sub.contentsGravity = kCAGravityResize;
+         sub.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+         sub.actions = @{
+            @"contents" : [NSNull null],
+            @"bounds" : [NSNull null],
+            @"position" : [NSNull null],
+            @"frame" : [NSNull null],
+            @"sublayers" : [NSNull null],
+         };
+         CGFloat scale = parent.contentsScale;
+         sub.contentsScale = (scale > 0.0) ? scale : 1.0;
+         sub.frame = parent.bounds;
+         sc->surf_state->content_layer = sub; /* +1 retain owned by surf_state */
+      }
+      sc->content_layer = sc->surf_state->content_layer;
+      CFRetain((CFTypeRef)sc->content_layer);
+      pthread_mutex_unlock(&sc->surf_state->mtx);
+   }
+
+   sc->present_box = present_box_create(
+      sc->surf_state, sc->sc_gen,
+      sc->composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+      sc->wants_edr);
+   if (!sc->present_box) {
+      CFRelease((CFTypeRef)sc->content_layer);
+      CFRelease((CFTypeRef)sc->parent_layer);
+      surface_state_unref(sc->surf_state);
+      pthread_cond_destroy(&sc->present_id_cond);
+      pthread_cond_destroy(&sc->present_q_cond);
+      pthread_cond_destroy(&sc->pool_cond);
+      pthread_cond_destroy(&sc->seq_cond);
+      pthread_mutex_destroy(&sc->lock);
+      vk_object_free(&device->vk, pAllocator, sc);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   bool wants_fifo = (sc->present_mode == VK_PRESENT_MODE_FIFO_KHR);
+   const VkSwapchainPresentModesCreateInfoKHR *modes_ci =
+      vk_find_struct_const(pCreateInfo->pNext, SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR);
+   if (modes_ci && modes_ci->pPresentModes) {
+      for (uint32_t i = 0; i < modes_ci->presentModeCount; i++) {
+         if (modes_ci->pPresentModes[i] == VK_PRESENT_MODE_FIFO_KHR) {
+            wants_fifo = true;
+            break;
+         }
+      }
+   }
+   wsi_vsync_init(&sc->vsync, wants_fifo);
 
    uint32_t init_layer_w = 0, init_layer_h = 0;
    CGFloat init_scale = 1.0;
@@ -1163,50 +1385,6 @@ radv_CreateSwapchainKHR(VkDevice _device,
    sc->created_layer_h = init_layer_h;
    sc->created_scale = init_scale;
    sc->had_nonzero_layer_bounds = (init_layer_w > 0 && init_layer_h > 0);
-
-   /* Create an isolated plain CALayer sublayer to host IOSurface contents so we never
-    * overwrite winemac.so's CAMetalLayer.contents directly or disturb WindowServer.
-    */
-   @autoreleasepool {
-      CALayer *parent = sc->parent_layer;
-      CALayer *sub = [[CALayer alloc] init];
-      sub.opaque = (sc->composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? YES : NO;
-      sub.contentsGravity = kCAGravityResize;
-      sub.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-      sub.actions = @{
-         @"contents" : [NSNull null],
-         @"bounds" : [NSNull null],
-         @"position" : [NSNull null],
-         @"frame" : [NSNull null],
-         @"sublayers" : [NSNull null],
-      };
-      if (sc->wants_edr) {
-         SEL edr_sel = NSSelectorFromString(@"setWantsExtendedDynamicRangeContent:");
-         if ([sub respondsToSelector:edr_sel])
-            [sub setValue:@YES forKey:@"wantsExtendedDynamicRangeContent"];
-      }
-      CGFloat scale = parent.contentsScale;
-      sub.contentsScale = (scale > 0.0) ? scale : 1.0;
-      sub.frame = parent.bounds;
-      sc->content_layer = sub; /* +1 retain from alloc/init */
-
-      CFRetain((CFTypeRef)parent);
-      CFRetain((CFTypeRef)sub);
-      void (^attach_sublayer)(void) = ^{
-         [CATransaction begin];
-         [CATransaction setDisableActions:YES];
-         sub.frame = parent.bounds;
-         [parent addSublayer:sub];
-         [CATransaction commit];
-         CFRelease((CFTypeRef)sub);
-         CFRelease((CFTypeRef)parent);
-      };
-      if ([NSThread isMainThread]) {
-         attach_sublayer();
-      } else {
-         dispatch_async(dispatch_get_main_queue(), attach_sublayer);
-      }
-   }
 
    sc->extent = pCreateInfo->imageExtent;
    if (sc->extent.width == 0 || sc->extent.height == 0)
@@ -1585,14 +1763,18 @@ fail:
          CFRelease(sc->present_box->pending_surf);
          sc->present_box->pending_surf = NULL;
       }
+      if (sc->present_box->displayed_surf) {
+         CFRelease(sc->present_box->displayed_surf);
+         sc->present_box->displayed_surf = NULL;
+      }
       pthread_mutex_unlock(&sc->present_box->mtx);
       present_box_unref(sc->present_box);
    }
-   detach_content_layer(sc->content_layer);
    if (sc->content_layer)
       CFRelease((CFTypeRef)sc->content_layer);
    if (sc->parent_layer)
       CFRelease((CFTypeRef)sc->parent_layer);
+   surface_state_unref(sc->surf_state);
    pthread_cond_destroy(&sc->present_id_cond);
    pthread_cond_destroy(&sc->present_q_cond);
    pthread_cond_destroy(&sc->pool_cond);
@@ -1616,8 +1798,6 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
    wsi_vsync_signal_stop(&sc->vsync);
    pthread_mutex_lock(&sc->lock);
    sc->present_thread_stop = true;
-   bool need_detach = !sc->content_layer_detached;
-   sc->content_layer_detached = true;
    pthread_cond_broadcast(&sc->present_q_cond);
    pthread_cond_broadcast(&sc->seq_cond);
    pthread_cond_broadcast(&sc->pool_cond);
@@ -1642,6 +1822,10 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
          CFRelease(sc->present_box->pending_surf);
          sc->present_box->pending_surf = NULL;
       }
+      if (sc->present_box->displayed_surf) {
+         CFRelease(sc->present_box->displayed_surf);
+         sc->present_box->displayed_surf = NULL;
+      }
       pthread_mutex_unlock(&sc->present_box->mtx);
       present_box_unref(sc->present_box);
       sc->present_box = NULL;
@@ -1655,8 +1839,6 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
               avg_fps, sc->min_dt_ms, sc->max_dt_ms);
    }
 
-   if (need_detach)
-      detach_content_layer(sc->content_layer);
    for (uint32_t i = 0; i < sc->image_count; i++)
       destroy_swapchain_image(device, &sc->images[i]);
    for (uint32_t p = 0; p < RADV_MACOS_WSI_IOSURFACE_POOL; p++)
@@ -1665,6 +1847,7 @@ radv_DestroySwapchainKHR(VkDevice _device, VkSwapchainKHR _swapchain,
       CFRelease((CFTypeRef)sc->content_layer);
    if (sc->parent_layer)
       CFRelease((CFTypeRef)sc->parent_layer);
+   surface_state_unref(sc->surf_state);
    pthread_cond_destroy(&sc->present_id_cond);
    pthread_cond_destroy(&sc->present_q_cond);
    pthread_cond_destroy(&sc->pool_cond);
@@ -1840,6 +2023,10 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 
    const VkPresentIdKHR *present_ids =
       vk_find_struct_const(pPresentInfo->pNext, PRESENT_ID_KHR);
+   const VkSwapchainPresentModeInfoKHR *present_mode_info =
+      vk_find_struct_const(pPresentInfo->pNext, SWAPCHAIN_PRESENT_MODE_INFO_KHR);
+   const VkSwapchainPresentFenceInfoKHR *present_fence_info =
+      vk_find_struct_const(pPresentInfo->pNext, SWAPCHAIN_PRESENT_FENCE_INFO_KHR);
 
    VkResult overall = VK_SUCCESS;
    bool waited_sems = false;
@@ -1850,6 +2037,13 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       uint64_t present_id = 0;
       if (present_ids && present_ids->pPresentIds && s < present_ids->swapchainCount)
          present_id = present_ids->pPresentIds[s];
+      VkFence present_fence = VK_NULL_HANDLE;
+      if (present_fence_info && present_fence_info->pFences && s < present_fence_info->swapchainCount)
+         present_fence = present_fence_info->pFences[s];
+      bool has_new_mode = (present_mode_info && present_mode_info->pPresentModes &&
+                           s < present_mode_info->swapchainCount);
+      VkPresentModeKHR req_mode = has_new_mode ? present_mode_info->pPresentModes[s]
+                                               : (sc ? sc->present_mode : VK_PRESENT_MODE_FIFO_KHR);
       VkResult geom_res = sc ? wsi_check_swapchain_geometry(sc) : VK_ERROR_OUT_OF_DATE_KHR;
       if (!sc || img_idx >= sc->image_count ||
           (geom_res != VK_SUCCESS && geom_res != VK_SUBOPTIMAL_KHR)) {
@@ -1866,14 +2060,17 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       uint64_t t_sub0 = sc->perf_stats_enabled ? wsi_monotonic_ns() : 0;
 
       /* 1. Pick a free zero-copy IOSurface pool slot (!in_flight && !IOSurfaceIsInUse
-       *    && != pending && != last_presented_surf) so GPU writes never race WindowServer.
+       *    && != pending && != displayed && != last_presented_surf) so GPU writes never
+       *    race WindowServer or an in-flight main-queue CATransaction.
        */
       int chosen_pool = -1;
       for (int attempt = 0; attempt < 32 && chosen_pool < 0; attempt++) {
          IOSurfaceRef pending = NULL;
+         IOSurfaceRef displayed = NULL;
          if (sc->present_box) {
             pthread_mutex_lock(&sc->present_box->mtx);
             pending = sc->present_box->pending_surf;
+            displayed = sc->present_box->displayed_surf;
             pthread_mutex_unlock(&sc->present_box->mtx);
          }
          pthread_mutex_lock(&sc->lock);
@@ -1881,7 +2078,8 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             uint32_t pool_idx = (sc->next_pool_idx + k) % sc->iosurface_pool_count;
             struct radv_macos_iosurf_slot *cand = &sc->iosurf_slots[pool_idx];
             if (!cand->in_flight && cand->surf &&
-                cand->surf != pending && cand->surf != sc->last_presented_surf &&
+                cand->surf != pending && cand->surf != displayed &&
+                cand->surf != sc->last_presented_surf &&
                 !IOSurfaceIsInUse(cand->surf)) {
                cand->in_flight = true;
                sc->next_pool_idx = (pool_idx + 1u) % sc->iosurface_pool_count;
@@ -1894,15 +2092,32 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             usleep(500);
       }
 
-      /* Fallback: wait for any non-in-flight pool slot so we never overwrite an active GPU blit */
+      /* Fallback: wait for a non-in-flight pool slot that is not queued or currently
+       * displayed by WindowServer so we never tear/flash the visible IOSurface.
+       */
       if (chosen_pool < 0) {
-         pthread_mutex_lock(&sc->lock);
          uint64_t deadline_ns = wsi_monotonic_ns() + RADV_MACOS_WSI_FENCE_TIMEOUT_NS;
-         while (chosen_pool < 0 && !sc->present_thread_stop) {
+         while (chosen_pool < 0) {
+            IOSurfaceRef pending = NULL;
+            IOSurfaceRef displayed = NULL;
+            if (sc->present_box) {
+               pthread_mutex_lock(&sc->present_box->mtx);
+               pending = sc->present_box->pending_surf;
+               displayed = sc->present_box->displayed_surf;
+               pthread_mutex_unlock(&sc->present_box->mtx);
+            }
+            pthread_mutex_lock(&sc->lock);
+            if (sc->present_thread_stop) {
+               pthread_mutex_unlock(&sc->lock);
+               break;
+            }
             for (uint32_t k = 0; k < sc->iosurface_pool_count; k++) {
                uint32_t pool_idx = (sc->next_pool_idx + k) % sc->iosurface_pool_count;
-               if (!sc->iosurf_slots[pool_idx].in_flight) {
-                  sc->iosurf_slots[pool_idx].in_flight = true;
+               struct radv_macos_iosurf_slot *cand = &sc->iosurf_slots[pool_idx];
+               if (!cand->in_flight && cand->surf &&
+                   cand->surf != pending && cand->surf != displayed &&
+                   cand->surf != sc->last_presented_surf) {
+                  cand->in_flight = true;
                   sc->next_pool_idx = (pool_idx + 1u) % sc->iosurface_pool_count;
                   chosen_pool = (int)pool_idx;
                   break;
@@ -1910,19 +2125,23 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
             }
             if (chosen_pool < 0) {
                uint64_t now_ns = wsi_monotonic_ns();
-               if (now_ns >= deadline_ns)
+               if (now_ns >= deadline_ns) {
+                  pthread_mutex_unlock(&sc->lock);
                   break;
+               }
                uint64_t rem_ns = deadline_ns - now_ns;
                struct timespec rel_ts = {
                   .tv_sec = (time_t)(rem_ns / 1000000000ULL),
                   .tv_nsec = (long)(rem_ns % 1000000000ULL),
                };
                if (pthread_cond_timedwait_relative_np(&sc->pool_cond, &sc->lock, &rel_ts) == ETIMEDOUT &&
-                   wsi_monotonic_ns() >= deadline_ns)
+                   wsi_monotonic_ns() >= deadline_ns) {
+                  pthread_mutex_unlock(&sc->lock);
                   break;
+               }
             }
+            pthread_mutex_unlock(&sc->lock);
          }
-         pthread_mutex_unlock(&sc->lock);
       }
 
       if (chosen_pool < 0) {
@@ -1966,6 +2185,13 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       pthread_mutex_lock(&sc->lock);
       while (sc->present_q_count >= RADV_MACOS_WSI_PRESENT_Q_CAP && !sc->present_thread_stop)
          pthread_cond_wait(&sc->pool_cond, &sc->lock);
+      if (has_new_mode) {
+         if (sc->stats_enabled && sc->present_mode != req_mode) {
+            fprintf(stderr, "radv-wsi-macos: swapchain#%u dynamic present mode %d -> %d\n",
+                    sc->sc_id, (int)sc->present_mode, (int)req_mode);
+         }
+         sc->present_mode = req_mode;
+      }
       uint64_t seq = ++img->submitted_seq;
       struct radv_macos_present_item *it = &sc->present_q[sc->present_q_tail];
       it->img_idx = img_idx;
@@ -1973,6 +2199,8 @@ radv_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
       it->seq = seq;
       it->present_id = present_id;
       it->submit_ns = t_sub1;
+      it->present_mode = sc->present_mode;
+      it->present_fence = present_fence;
       sc->present_q_tail = (sc->present_q_tail + 1u) % RADV_MACOS_WSI_PRESENT_Q_CAP;
       sc->present_q_count++;
       if (sc->perf_stats_enabled && sc->extent.width >= 800u)
@@ -2077,4 +2305,28 @@ radv_WaitForPresentKHR(VkDevice _device, VkSwapchainKHR _swapchain,
 
    pthread_mutex_unlock(&sc->lock);
    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_ReleaseSwapchainImagesKHR(VkDevice _device,
+                               const VkReleaseSwapchainImagesInfoKHR *pReleaseInfo)
+{
+   (void)_device;
+   if (!pReleaseInfo || pReleaseInfo->swapchain == VK_NULL_HANDLE)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   VK_FROM_HANDLE(radv_macos_swapchain, sc, pReleaseInfo->swapchain);
+   if (!sc || sc->retired || sc->present_thread_stop)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   for (uint32_t i = 0; i < pReleaseInfo->imageIndexCount; i++) {
+      if (pReleaseInfo->pImageIndices[i] >= sc->image_count)
+         return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_ReleaseSwapchainImagesEXT(VkDevice _device,
+                               const VkReleaseSwapchainImagesInfoKHR *pReleaseInfo)
+{
+   return radv_ReleaseSwapchainImagesKHR(_device, pReleaseInfo);
 }
