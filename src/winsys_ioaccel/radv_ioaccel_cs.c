@@ -657,7 +657,7 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    if (ip == AMD_IP_GFX && !is_nop_sync &&
        atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_acquire) >= max_gfx_inflight) {
       uint64_t fprof_bp0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
-      uint64_t deadline_ns = cs_mono_ns() + 2ULL * 1000000000ULL;
+      uint64_t deadline_ns = cs_mono_ns() + RADV_IOACCEL_GFX_BACKPRESSURE_TIMEOUT_NS;
       pthread_mutex_lock(&ctx->inflight_mtx[AMD_IP_GFX]);
       atomic_fetch_add_explicit(&ctx->inflight_waiters[AMD_IP_GFX], 1, memory_order_seq_cst);
       while (atomic_load_explicit(&ctx->inflight_count[AMD_IP_GFX], memory_order_seq_cst) >=

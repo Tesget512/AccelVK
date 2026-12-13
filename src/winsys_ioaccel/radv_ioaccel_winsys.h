@@ -68,6 +68,7 @@ bool radv_ioaccel_winsys_is_device_lost(struct radeon_winsys *_ws);
 #define RADV_IOACCEL_KCMD_SIGNAL_EVENT      6u
 #define RADV_IOACCEL_KCMD_WAIT_EVENT        7u
 #define RADV_IOACCEL_WAIT_TIMEOUT_NS        (5ULL * 1000000000ULL)
+#define RADV_IOACCEL_GFX_BACKPRESSURE_TIMEOUT_NS (25ULL * 1000000000ULL)
 
 typedef struct __attribute__((packed)) {
    uint32_t type;             /* +0x00: 0x00 = Shared SysMem, 0x40 = Private VRAM */

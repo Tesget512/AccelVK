@@ -1733,6 +1733,7 @@ radv_CreateSwapchainKHR(VkDevice _device,
 
    pthread_attr_t pt_attr;
    pthread_attr_init(&pt_attr);
+   pthread_attr_setstacksize(&pt_attr, 8 * 1024 * 1024);
    pthread_attr_set_qos_class_np(&pt_attr, QOS_CLASS_USER_INTERACTIVE, 0);
    int pt_rc = pthread_create(&sc->present_thread, &pt_attr, present_thread_main, sc);
    pthread_attr_destroy(&pt_attr);

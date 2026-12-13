@@ -1476,6 +1476,139 @@ index 8e0c436..ed8bb8e 100644
 +#endif
     return result;
  }
+diff --git a/src/amd/vulkan/radv_pipeline_rt.c b/src/amd/vulkan/radv_pipeline_rt.c
+index b6dbe23..1ca602d 100644
+--- a/src/amd/vulkan/radv_pipeline_rt.c
++++ b/src/amd/vulkan/radv_pipeline_rt.c
+@@ -29,6 +29,10 @@
+ #include "aco_interface.h"
+ #include "radv_shader.h"
+ 
++#ifdef __APPLE__
++#include <pthread.h>
++#endif
++
+ struct rt_handle_hash_entry {
+    uint32_t key;
+    char hash[BLAKE3_KEY_LEN];
+@@ -1088,7 +1092,7 @@ postprocess_rt_config(struct ac_shader_config *config, const struct radeon_info
+    config->rsrc3 = (config->rsrc3 & C_00B8A0_SHARED_VGPR_CNT) | S_00B8A0_SHARED_VGPR_CNT(config->num_shared_vgprs / 8);
+ }
+ 
+-static void
++static VkResult
+ compile_rt_prolog(struct radv_device *device, struct radv_ray_tracing_pipeline *pipeline)
+ {
+    const bool uses_descriptor_heap = pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+@@ -1110,6 +1114,8 @@ compile_rt_prolog(struct radv_device *device, struct radv_ray_tracing_pipeline *
+ 
+    pipeline->prolog = radv_compile_rt_prolog(device, &prolog_stage, &debug);
+    ralloc_free(prolog_stage.nir);
++   if (!pipeline->prolog)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+    bool has_traversal = !!pipeline->base.base.shaders[MESA_SHADER_INTERSECTION];
+ 
+@@ -1159,6 +1165,7 @@ compile_rt_prolog(struct radv_device *device, struct radv_ray_tracing_pipeline *
+ 
+    pipeline->prolog->max_waves = radv_get_max_waves(device, config, &pipeline->prolog->info);
+    pipeline->prolog->info.push_constant_size = push_constant_size;
++   return VK_SUCCESS;
+ }
+ 
+ void
+@@ -1434,7 +1441,9 @@ radv_rt_pipeline_create(VkDevice _device, VkPipelineCache _cache, const VkRayTra
+ 
+    if (!(pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
+       compute_rt_stack_size(pCreateInfo, pipeline);
+-      compile_rt_prolog(device, pipeline);
++      result = compile_rt_prolog(device, pipeline);
++      if (result != VK_SUCCESS)
++         goto fail;
+    }
+ 
+    /* write shader VAs into group handles */
+@@ -1483,11 +1492,11 @@ radv_destroy_ray_tracing_pipeline(struct radv_device *device, struct radv_ray_tr
+       radv_shader_unref(device, pipeline->base.base.shaders[MESA_SHADER_INTERSECTION]);
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-radv_CreateRayTracingPipelinesKHR(VkDevice _device, VkDeferredOperationKHR deferredOperation,
+-                                  VkPipelineCache pipelineCache, uint32_t count,
+-                                  const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
+-                                  const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
++static VkResult
++radv_create_rt_pipelines_impl(VkDevice _device, VkDeferredOperationKHR deferredOperation,
++                              VkPipelineCache pipelineCache, uint32_t count,
++                              const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
++                              const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
+ {
+    VkResult result = VK_SUCCESS;
+ 
+@@ -1518,6 +1527,63 @@ radv_CreateRayTracingPipelinesKHR(VkDevice _device, VkDeferredOperationKHR defer
+    return result;
+ }
+ 
++#ifdef __APPLE__
++struct radv_rt_pipeline_create_args {
++   VkDevice device;
++   VkDeferredOperationKHR deferredOperation;
++   VkPipelineCache pipelineCache;
++   uint32_t count;
++   const VkRayTracingPipelineCreateInfoKHR *pCreateInfos;
++   const VkAllocationCallbacks *pAllocator;
++   VkPipeline *pPipelines;
++   VkResult result;
++};
++
++static void *
++radv_create_rt_pipelines_thread(void *arg)
++{
++   struct radv_rt_pipeline_create_args *a = arg;
++   a->result = radv_create_rt_pipelines_impl(a->device, a->deferredOperation, a->pipelineCache, a->count,
++                                             a->pCreateInfos, a->pAllocator, a->pPipelines);
++   return NULL;
++}
++#endif
++
++VKAPI_ATTR VkResult VKAPI_CALL
++radv_CreateRayTracingPipelinesKHR(VkDevice _device, VkDeferredOperationKHR deferredOperation,
++                                  VkPipelineCache pipelineCache, uint32_t count,
++                                  const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
++                                  const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
++{
++#ifdef __APPLE__
++   if (pthread_get_stacksize_np(pthread_self()) < 4u * 1024u * 1024u) {
++      struct radv_rt_pipeline_create_args args = {
++         .device = _device,
++         .deferredOperation = deferredOperation,
++         .pipelineCache = pipelineCache,
++         .count = count,
++         .pCreateInfos = pCreateInfos,
++         .pAllocator = pAllocator,
++         .pPipelines = pPipelines,
++         .result = VK_ERROR_OUT_OF_HOST_MEMORY,
++      };
++      pthread_attr_t attr;
++      if (pthread_attr_init(&attr) == 0) {
++         pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
++         pthread_t th;
++         int rc = pthread_create(&th, &attr, radv_create_rt_pipelines_thread, &args);
++         pthread_attr_destroy(&attr);
++         if (rc == 0) {
++            pthread_join(th, NULL);
++            return args.result;
++         }
++      }
++   }
++#endif
++   return radv_create_rt_pipelines_impl(_device, deferredOperation, pipelineCache, count, pCreateInfos, pAllocator,
++                                        pPipelines);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ radv_GetRayTracingShaderGroupHandlesKHR(VkDevice device, VkPipeline _pipeline, uint32_t firstGroup, uint32_t groupCount,
+                                         size_t dataSize, void *pData)
 diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
 index 4365607..54ae4c7 100644
 --- a/src/amd/vulkan/radv_queue.c
@@ -1551,6 +1684,37 @@ index e5d5125..7c2cfc3 100644
     DIR *dir = opendir(RADV_FTRACE_INSTANCE_PATH);
     if (!dir) {
        fprintf(stderr,
+diff --git a/src/c11/impl/threads_posix.c b/src/c11/impl/threads_posix.c
+index 6db8c42..3df3390 100644
+--- a/src/c11/impl/threads_posix.c
++++ b/src/c11/impl/threads_posix.c
+@@ -252,10 +252,26 @@ thrd_create(thrd_t *thr, thrd_start_t func, void *arg)
+     if (!pack) return thrd_nomem;
+     pack->func = func;
+     pack->arg = arg;
++#ifdef __APPLE__
++    pthread_attr_t attr;
++    int rc;
++    if (pthread_attr_init(&attr) != 0) {
++        free(pack);
++        return thrd_error;
++    }
++    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
++    rc = pthread_create(thr, &attr, impl_thrd_routine, pack);
++    pthread_attr_destroy(&attr);
++    if (rc != 0) {
++        free(pack);
++        return thrd_error;
++    }
++#else
+     if (pthread_create(thr, NULL, impl_thrd_routine, pack) != 0) {
+         free(pack);
+         return thrd_error;
+     }
++#endif
+     return thrd_success;
+ }
+ 
 diff --git a/src/util/xmlconfig.c b/src/util/xmlconfig.c
 index 81436d7..fe0ac66 100644
 --- a/src/util/xmlconfig.c
