@@ -50,10 +50,34 @@ index 6bebb4a..a04f39d 100644
  
  nir_def *
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 46c3dbc..7fe756d 100644
+index 46c3dbc..087fbad 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
-@@ -299,6 +299,18 @@ radv_is_rt_wave64_enabled(const struct radv_physical_device *pdev)
+@@ -296,9 +296,42 @@ radv_is_rt_wave64_enabled(const struct radv_physical_device *pdev)
+    return instance->perftest_flags & RADV_PERFTEST_RT_WAVE_64 || pdev->drirc.debug.rt_wave64;
+ }
+ 
++#ifdef __APPLE__
++static bool g_radv_apple_disable_rt;
++static bool g_radv_apple_sw_rt;
++
++static void
++radv_apple_rt_env_init_once(void)
++{
++   const char *dis_rt = getenv("ACCELVK_DISABLE_RT");
++   g_radv_apple_disable_rt = (dis_rt && dis_rt[0] == '1');
++   const char *sw_rt = getenv("ACCELVK_SW_RT");
++   g_radv_apple_sw_rt = (sw_rt && sw_rt[0] == '1');
++}
++
++static inline void
++radv_apple_rt_env_ensure(void)
++{
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++   pthread_once(&once, radv_apple_rt_env_init_once);
++}
++#endif
++
  bool
  radv_enable_rt(const struct radv_physical_device *pdev)
  {
@@ -64,15 +88,15 @@ index 46c3dbc..7fe756d 100644
 +    * Set ACCELVK_DISABLE_RT=1 to disable RT extensions cleanly, or
 +    * ACCELVK_SW_RT=1 / RADV_EXPERIMENTAL=emulate_rt for software BVH traversal.
 +    */
-+   const char *dis_rt = getenv("ACCELVK_DISABLE_RT");
-+   if (dis_rt && dis_rt[0] == '1')
++   radv_apple_rt_env_ensure();
++   if (g_radv_apple_disable_rt)
 +      return false;
 +#endif
 +
     if (!pdev->info.compiler_info.has_image_bvh_intersect_ray && !radv_emulate_rt(pdev))
        return false;
  
-@@ -315,6 +327,21 @@ radv_emulate_rt(const struct radv_physical_device *pdev)
+@@ -315,6 +348,19 @@ radv_emulate_rt(const struct radv_physical_device *pdev)
     if (instance->experimental_flags & RADV_EXPERIMENTAL_EMULATE_RT)
        return true;
  
@@ -84,10 +108,8 @@ index 46c3dbc..7fe756d 100644
 +    * ACCELVK_SW_RT=1 or RADV_EXPERIMENTAL=emulate_rt.
 +    */
 +   if (pdev->info.compiler_info.has_image_bvh_intersect_ray) {
-+      const char *sw_rt = getenv("ACCELVK_SW_RT");
-+      if (sw_rt && sw_rt[0] == '1')
-+         return true;
-+      return false;
++      radv_apple_rt_env_ensure();
++      return g_radv_apple_sw_rt;
 +   }
 +#endif
 +
