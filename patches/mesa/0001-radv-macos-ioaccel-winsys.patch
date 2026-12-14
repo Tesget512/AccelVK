@@ -820,6 +820,22 @@ index 4105774..cd1214c 100644
 +   return VK_SUCCESS;
 +}
 +#endif
+diff --git a/src/amd/vulkan/radv_device.h b/src/amd/vulkan/radv_device.h
+index d37f53d..c8d37e2 100644
+--- a/src/amd/vulkan/radv_device.h
++++ b/src/amd/vulkan/radv_device.h
+@@ -195,6 +195,11 @@ struct radv_device {
+    struct radeon_winsys_ctx *shader_upload_hw_ctx;
+    VkSemaphore shader_upload_sem;
+    uint64_t shader_upload_seq;
++   uint64_t shader_upload_flushed_seq;
++   struct radv_shader_dma_submission *shader_upload_pending;
++   uint32_t shader_upload_pending_offset;
++   uint32_t shader_upload_pending_count;
++   bool shader_upload_batch;
+    struct list_head shader_dma_submissions;
+    mtx_t shader_dma_submission_list_mutex;
+    cnd_t shader_dma_submission_list_cond;
 diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
 index dcc1717..a725afe 100644
 --- a/src/amd/vulkan/radv_device_memory.c
@@ -1610,7 +1626,7 @@ index b6dbe23..1ca602d 100644
  radv_GetRayTracingShaderGroupHandlesKHR(VkDevice device, VkPipeline _pipeline, uint32_t firstGroup, uint32_t groupCount,
                                          size_t dataSize, void *pData)
 diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
-index 4365607..54ae4c7 100644
+index 4365607..7db658a 100644
 --- a/src/amd/vulkan/radv_queue.c
 +++ b/src/amd/vulkan/radv_queue.c
 @@ -698,9 +698,11 @@ radv_emit_graphics(struct radv_device *device, struct radv_cmd_stream *cs)
@@ -1625,6 +1641,293 @@ index 4365607..54ae4c7 100644
  
        if (has_clear_state) {
           ac_pm4_cmd_add(pm4, PKT3(PKT3_CLEAR_STATE, 0, 0));
+@@ -1673,7 +1675,22 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+       shader_upload_seq = MAX2(shader_upload_seq, cmd_buffer->queue_state.shader_upload_seq);
+    }
+ 
++   if (unlikely(device->shader_use_invisible_vram && device->shader_upload_batch &&
++                p_atomic_read(&device->shader_upload_pending_count) > 0)) {
++      result = radv_shader_flush_uploads(device, 0);
++      if (result != VK_SUCCESS)
++         goto fail;
++      if (shader_upload_seq > 0)
++         shader_upload_seq = MAX2(shader_upload_seq, p_atomic_read(&device->shader_upload_flushed_seq));
++   }
++
+    if (shader_upload_seq > queue->last_shader_upload_seq) {
++      if (unlikely(device->shader_upload_batch && shader_upload_seq > p_atomic_read(&device->shader_upload_flushed_seq))) {
++         result = radv_shader_flush_uploads(device, shader_upload_seq);
++         if (result != VK_SUCCESS)
++            goto fail;
++      }
++
+       /* Patch the wait array to add waiting for referenced shaders to upload. */
+       struct vk_sync_wait *new_waits = malloc(sizeof(struct vk_sync_wait) * (wait_count + 1));
+       if (!new_waits) {
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 7fad462..6acc46e 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -1026,6 +1026,12 @@ radv_shader_wait_for_upload(struct radv_device *device, uint64_t seq)
+    if (!seq)
+       return VK_SUCCESS;
+ 
++   if (unlikely(device->shader_upload_batch && seq > p_atomic_read(&device->shader_upload_flushed_seq))) {
++      VkResult flush_res = radv_shader_flush_uploads(device, seq);
++      if (flush_res != VK_SUCCESS)
++         return flush_res;
++   }
++
+    const VkSemaphoreWaitInfo wait_info = {
+       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+       .pSemaphores = &device->shader_upload_sem,
+@@ -1480,6 +1486,17 @@ radv_init_shader_upload_queue(struct radv_device *device)
+    if (result != VK_SUCCESS)
+       return result;
+ 
++#ifdef __APPLE__
++   const char *no_batch = getenv("ACCELVK_NO_SHADER_UPLOAD_BATCH");
++   device->shader_upload_batch = !(no_batch && no_batch[0] == '1');
++#else
++   device->shader_upload_batch = false;
++#endif
++   device->shader_upload_pending = NULL;
++   device->shader_upload_pending_offset = 0;
++   device->shader_upload_pending_count = 0;
++   device->shader_upload_flushed_seq = 0;
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -1492,6 +1509,13 @@ radv_destroy_shader_upload_queue(struct radv_device *device)
+    struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
+    struct radeon_winsys *ws = device->ws;
+ 
++   if (device->shader_upload_pending) {
++      list_addtail(&device->shader_upload_pending->list, &device->shader_dma_submissions);
++      device->shader_upload_pending = NULL;
++      device->shader_upload_pending_offset = 0;
++      device->shader_upload_pending_count = 0;
++   }
++
+    /* Upload queue should be idle assuming that shaders are not leaked */
+    if (device->shader_upload_sem)
+       disp->DestroySemaphore(radv_device_to_handle(device), device->shader_upload_sem, NULL);
+@@ -2289,6 +2313,154 @@ fail:
+    return NULL;
+ }
+ 
++#define RADV_SHADER_UPLOAD_BATCH_BO_SIZE     (1024u * 1024u)
++#define RADV_SHADER_UPLOAD_BATCH_MAX_SHADERS 256u
++#define RADV_SHADER_UPLOAD_BATCH_ALIGN       256u
++
++static VkResult
++radv_shader_flush_uploads_locked(struct radv_device *device)
++{
++   struct radv_shader_dma_submission *pending = device->shader_upload_pending;
++   if (!pending)
++      return VK_SUCCESS;
++
++   device->shader_upload_pending = NULL;
++   device->shader_upload_pending_offset = 0;
++   p_atomic_set(&device->shader_upload_pending_count, 0);
++
++   struct radv_cmd_stream *cs = pending->cs;
++   struct radeon_winsys *ws = device->ws;
++
++   VkResult result = radv_finalize_cmd_stream(device, cs);
++   if (result != VK_SUCCESS) {
++      radv_shader_dma_push_submission(device, pending, 0);
++      return result;
++   }
++
++   uint64_t upload_seq = device->shader_upload_seq + 1;
++
++   struct vk_semaphore *semaphore = vk_semaphore_from_handle(device->shader_upload_sem);
++   struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
++   const struct vk_sync_signal signal_info = {
++      .sync = sync,
++      .signal_value = upload_seq,
++      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++   };
++
++   struct radv_winsys_submit_info submit = {
++      .ip_type = AMD_IP_SDMA,
++      .queue_index = 0,
++      .cs_array = &cs->b,
++      .cs_count = 1,
++   };
++
++   result = ws->cs_submit(device->shader_upload_hw_ctx, &submit, 0, NULL, 1, &signal_info);
++   if (result != VK_SUCCESS) {
++      radv_shader_dma_push_submission(device, pending, 0);
++      return result;
++   }
++
++   device->shader_upload_seq = upload_seq;
++   p_atomic_set(&device->shader_upload_flushed_seq, upload_seq);
++   radv_shader_dma_push_submission(device, pending, upload_seq);
++   return VK_SUCCESS;
++}
++
++VkResult
++radv_shader_flush_uploads(struct radv_device *device, uint64_t seq)
++{
++   if (!device->shader_use_invisible_vram || !device->shader_upload_batch)
++      return VK_SUCCESS;
++
++   mtx_lock(&device->shader_upload_hw_ctx_mutex);
++   VkResult result = VK_SUCCESS;
++   if (device->shader_upload_pending && (seq == 0 || device->shader_upload_seq < seq))
++      result = radv_shader_flush_uploads_locked(device);
++   mtx_unlock(&device->shader_upload_hw_ctx_mutex);
++   return result;
++}
++
++typedef bool (*radv_shader_fill_fn)(struct radv_device *device, void *ctx, void *dst_ptr);
++
++static bool
++radv_shader_upload_batched(struct radv_device *device, struct radeon_winsys_bo *dst_bo, uint64_t dst_va,
++                           uint64_t size, radv_shader_fill_fn fill_fn, void *fill_ctx, uint64_t *upload_seq_out)
++{
++   struct radeon_winsys *ws = device->ws;
++   uint64_t aligned_size = align64(MAX2(size, (uint64_t)RADV_SHADER_UPLOAD_BATCH_ALIGN), RADV_SHADER_UPLOAD_BATCH_ALIGN);
++
++   mtx_lock(&device->shader_upload_hw_ctx_mutex);
++
++   for (;;) {
++      struct radv_shader_dma_submission *pending = device->shader_upload_pending;
++      if (pending) {
++         if ((uint64_t)device->shader_upload_pending_offset + aligned_size <= pending->bo_size &&
++             device->shader_upload_pending_count < RADV_SHADER_UPLOAD_BATCH_MAX_SHADERS) {
++            uint32_t offset = device->shader_upload_pending_offset;
++            if (!fill_fn(device, fill_ctx, pending->ptr + offset)) {
++               mtx_unlock(&device->shader_upload_hw_ctx_mutex);
++               return false;
++            }
++            radv_sdma_copy_memory(device, pending->cs, radv_buffer_get_va(pending->bo) + offset, dst_va, size, false);
++            radv_cs_add_buffer(ws, pending->cs->b, dst_bo);
++            device->shader_upload_pending_offset = offset + (uint32_t)aligned_size;
++            p_atomic_set(&device->shader_upload_pending_count, device->shader_upload_pending_count + 1u);
++            *upload_seq_out = device->shader_upload_seq + 1;
++            mtx_unlock(&device->shader_upload_hw_ctx_mutex);
++            return true;
++         }
++
++         if (radv_shader_flush_uploads_locked(device) != VK_SUCCESS) {
++            mtx_unlock(&device->shader_upload_hw_ctx_mutex);
++            return false;
++         }
++      }
++
++      /* Acquire & wait on a free submission outside shader_upload_hw_ctx_mutex to avoid deadlocks. */
++      mtx_unlock(&device->shader_upload_hw_ctx_mutex);
++
++      struct radv_shader_dma_submission *sub = radv_shader_dma_pop_submission(device);
++      if (radv_shader_wait_for_upload(device, sub->seq) != VK_SUCCESS) {
++         radv_shader_dma_push_submission(device, sub, 0);
++         return false;
++      }
++
++      radv_reset_cmd_stream(device, sub->cs);
++      uint64_t req_bo_size = MAX2(aligned_size, (uint64_t)RADV_SHADER_UPLOAD_BATCH_BO_SIZE);
++      if (sub->bo_size < req_bo_size) {
++         if (radv_shader_dma_resize_upload_buf(device, sub, req_bo_size) != VK_SUCCESS) {
++            radv_shader_dma_push_submission(device, sub, 0);
++            return false;
++         }
++      }
++      radv_cs_add_buffer(ws, sub->cs->b, sub->bo);
++
++      mtx_lock(&device->shader_upload_hw_ctx_mutex);
++      if (!device->shader_upload_pending) {
++         device->shader_upload_pending = sub;
++         device->shader_upload_pending_offset = 0;
++         p_atomic_set(&device->shader_upload_pending_count, 0);
++      } else {
++         /* Another thread already opened a fresh pending batch while we waited; return ours cleanly. */
++         radv_shader_dma_push_submission(device, sub, 0);
++      }
++   }
++}
++
++static bool
++radv_shader_fill_from_shader(struct radv_device *device, void *ctx, void *dst_ptr)
++{
++   return radv_shader_get_code(device, (struct radv_shader *)ctx, dst_ptr);
++}
++
++static bool
++radv_shader_fill_from_part_binary(struct radv_device *device, void *ctx, void *dst_ptr)
++{
++   const struct radv_shader_part_binary *bin = (const struct radv_shader_part_binary *)ctx;
++   memcpy(dst_ptr, bin->data, bin->code_size);
++   return true;
++}
++
+ /*
+  * If upload_seq_out is NULL, this function blocks until the DMA is complete. Otherwise, the
+  * semaphore value to wait on device->shader_upload_sem is stored in *upload_seq_out.
+@@ -2303,6 +2475,14 @@ radv_shader_dma_submit(struct radv_device *device, struct radv_shader_dma_submis
+ 
+    mtx_lock(&device->shader_upload_hw_ctx_mutex);
+ 
++   if (device->shader_upload_pending) {
++      if (radv_shader_flush_uploads_locked(device) != VK_SUCCESS) {
++         mtx_unlock(&device->shader_upload_hw_ctx_mutex);
++         radv_shader_dma_push_submission(device, submission, 0);
++         return false;
++      }
++   }
++
+    uint64_t upload_seq = device->shader_upload_seq + 1;
+ 
+    struct vk_semaphore *semaphore = vk_semaphore_from_handle(device->shader_upload_sem);
+@@ -2327,6 +2507,7 @@ radv_shader_dma_submit(struct radv_device *device, struct radv_shader_dma_submis
+       return false;
+    }
+    device->shader_upload_seq = upload_seq;
++   p_atomic_set(&device->shader_upload_flushed_seq, upload_seq);
+    mtx_unlock(&device->shader_upload_hw_ctx_mutex);
+ 
+    radv_shader_dma_push_submission(device, submission, upload_seq);
+@@ -2346,6 +2527,11 @@ bool
+ radv_shader_upload(struct radv_device *device, struct radv_shader *shader)
+ {
+    if (device->shader_use_invisible_vram) {
++      if (device->shader_upload_batch) {
++         return radv_shader_upload_batched(device, shader->bo, shader->va, shader->code_size,
++                                           radv_shader_fill_from_shader, shader, &shader->upload_seq);
++      }
++
+       struct radv_shader_dma_submission *submission =
+          radv_shader_dma_get_submission(device, shader->bo, shader->va, shader->code_size);
+       if (!submission)
+@@ -2576,6 +2762,11 @@ radv_shader_part_binary_upload(struct radv_device *device, const struct radv_sha
+ 
+    if (device->shader_use_invisible_vram) {
+       uint64_t va = radv_buffer_get_va(shader_part->alloc->arena->bo) + shader_part->alloc->offset;
++      if (device->shader_upload_batch) {
++         return radv_shader_upload_batched(device, shader_part->alloc->arena->bo, va, bin->code_size,
++                                           radv_shader_fill_from_part_binary, (void *)bin, &shader_part->upload_seq);
++      }
++
+       submission = radv_shader_dma_get_submission(device, shader_part->alloc->arena->bo, va, bin->code_size);
+       if (!submission)
+          return false;
+diff --git a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+index 9e15f35..339e86d 100644
+--- a/src/amd/vulkan/radv_shader.h
++++ b/src/amd/vulkan/radv_shader.h
+@@ -716,6 +716,8 @@ void radv_shader_dump_asm(const struct radv_compiler_info *compiler_info, struct
+ char *radv_dump_nir_shaders(const struct radv_compiler_info *compiler_info, struct nir_shader *const *shaders,
+                             int shader_count);
+ 
++VkResult radv_shader_flush_uploads(struct radv_device *device, uint64_t seq);
++
+ VkResult radv_shader_wait_for_upload(struct radv_device *device, uint64_t seq);
+ 
+ struct radv_shader_dma_submission *radv_shader_dma_pop_submission(struct radv_device *device);
 diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
 index a03c6fc..4921c5b 100644
 --- a/src/amd/vulkan/radv_wsi.c
