@@ -7,12 +7,17 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RADV_DYLIB="${ROOT_DIR}/build/mesa/src/amd/vulkan/libvulkan_radeon.dylib"
+OVERLAY_DYLIB="${ROOT_DIR}/build/mesa/src/vulkan/overlay-layer/libVkLayer_MESA_overlay.dylib"
 LOADER_DYLIB="${ROOT_DIR}/build/vulkan-loader/loader/libvulkan.1.dylib"
 RADV_DRIRC_CONF="${ROOT_DIR}/third_party/mesa/src/amd/vulkan/00-radv-defaults.conf"
 DIST_DIR="${ROOT_DIR}/dist/AccelVK-macos-x86_64"
 
 if [ ! -f "${RADV_DYLIB}" ]; then
     echo "ERROR: ${RADV_DYLIB} not found. Run ./scripts/build_radv_macos.sh first." >&2
+    exit 1
+fi
+if [ ! -f "${OVERLAY_DYLIB}" ]; then
+    echo "ERROR: ${OVERLAY_DYLIB} not found. Run ./scripts/build_radv_macos.sh first." >&2
     exit 1
 fi
 if [ ! -f "${LOADER_DYLIB}" ]; then
@@ -25,18 +30,20 @@ if [ ! -f "${RADV_DRIRC_CONF}" ]; then
 fi
 
 rm -rf "${DIST_DIR}"
-mkdir -p "${DIST_DIR}" "${DIST_DIR}/drirc.d"
+mkdir -p "${DIST_DIR}" "${DIST_DIR}/drirc.d" "${DIST_DIR}/explicit_layer.d"
 
 cp -f "${RADV_DYLIB}" "${DIST_DIR}/libvulkan_radeon.dylib"
+cp -f "${OVERLAY_DYLIB}" "${DIST_DIR}/libVkLayer_MESA_overlay.dylib"
 cp -f "${LOADER_DYLIB}" "${DIST_DIR}/libvulkan.1.dylib"
 ln -sf "libvulkan.1.dylib" "${DIST_DIR}/libvulkan.dylib"
-chmod 755 "${DIST_DIR}/libvulkan_radeon.dylib" "${DIST_DIR}/libvulkan.1.dylib"
+chmod 755 "${DIST_DIR}/libvulkan_radeon.dylib" "${DIST_DIR}/libVkLayer_MESA_overlay.dylib" "${DIST_DIR}/libvulkan.1.dylib"
 
 cp -f "${RADV_DRIRC_CONF}" "${DIST_DIR}/drirc.d/00-radv-defaults.conf"
 chmod 644 "${DIST_DIR}/drirc.d/00-radv-defaults.conf"
 
 # Relocate install_name IDs to @loader_path
 install_name_tool -id "@loader_path/libvulkan_radeon.dylib" "${DIST_DIR}/libvulkan_radeon.dylib"
+install_name_tool -id "@loader_path/libVkLayer_MESA_overlay.dylib" "${DIST_DIR}/libVkLayer_MESA_overlay.dylib"
 install_name_tool -id "@loader_path/libvulkan.1.dylib" "${DIST_DIR}/libvulkan.1.dylib"
 
 # Bundle any non-system dylib dependencies (e.g. Homebrew libzstd.1.dylib) beside the ICD
@@ -65,6 +72,7 @@ relocate_non_system_deps() {
 }
 
 relocate_non_system_deps "${DIST_DIR}/libvulkan_radeon.dylib"
+relocate_non_system_deps "${DIST_DIR}/libVkLayer_MESA_overlay.dylib"
 relocate_non_system_deps "${DIST_DIR}/libvulkan.1.dylib"
 
 # Re-sign modified Mach-O binaries with ad-hoc signature (required on modern macOS)
@@ -85,6 +93,21 @@ cat > "${DIST_DIR}/accelvk_icd.json" <<'EOF'
 }
 EOF
 
+# Emit portable Mesa Vulkan Overlay explicit layer manifest
+cat > "${DIST_DIR}/explicit_layer.d/VkLayer_MESA_overlay.json" <<'EOF'
+{
+    "file_format_version": "1.0.0",
+    "layer": {
+        "name": "VK_LAYER_MESA_overlay",
+        "type": "GLOBAL",
+        "library_path": "../libVkLayer_MESA_overlay.dylib",
+        "api_version": "1.4.303",
+        "implementation_version": "1",
+        "description": "Mesa Overlay layer"
+    }
+}
+EOF
+
 cp -f "${ROOT_DIR}/LICENSE" "${DIST_DIR}/LICENSE"
 
 cat > "${DIST_DIR}/USAGE.md" <<'EOF'
@@ -92,11 +115,19 @@ cat > "${DIST_DIR}/USAGE.md" <<'EOF'
 
 ## Contents
 - `libvulkan_radeon.dylib` — Mesa RADV + ACO Vulkan 1.4 ICD (`winsys/ioaccel` + zero-Metal `IOSurface`/`CALayer` WSI)
+- `libVkLayer_MESA_overlay.dylib` & `explicit_layer.d/VkLayer_MESA_overlay.json` — Official upstream Mesa Vulkan HUD overlay layer (`VK_LAYER_MESA_overlay`, zero-Metal, zero overhead when disabled)
 - `libvulkan.1.dylib` / `libvulkan.dylib` — Khronos Vulkan Loader
 - `accelvk_icd.json` — Portable Vulkan ICD manifest (relative `./libvulkan_radeon.dylib`)
 - `drirc.d/00-radv-defaults.conf` — Upstream Mesa RADV application/engine workarounds (auto-loaded from `<dylib_dir>/drirc.d` when `DRIRC_CONFIGDIR` is unset)
 - `libzstd.1.dylib` — Bundled compression runtime (relocated to `@loader_path`)
 - `LICENSE` — GNU General Public License v3.0 (`GPL-3.0-only`)
+
+## Optional Vulkan HUD (`VK_LAYER_MESA_overlay`)
+```bash
+export VK_ADD_LAYER_PATH="${ACCELVK_DIR}/explicit_layer.d"
+export VK_INSTANCE_LAYERS="VK_LAYER_MESA_overlay"
+export VK_LAYER_MESA_OVERLAY_CONFIG="fps=1,frame_timing=1,device=0,format=0,position=top-left,fps_sampling_period=500"
+```
 
 ## Native macOS Vulkan Applications
 ```bash
@@ -172,7 +203,13 @@ if [ ! -s "${DIST_DIR}/drirc.d/00-radv-defaults.conf" ]; then
     echo "ERROR: Missing or empty ${DIST_DIR}/drirc.d/00-radv-defaults.conf!" >&2
     exit 1
 fi
+if [ ! -s "${DIST_DIR}/explicit_layer.d/VkLayer_MESA_overlay.json" ]; then
+    echo "ERROR: Missing or empty ${DIST_DIR}/explicit_layer.d/VkLayer_MESA_overlay.json!" >&2
+    exit 1
+fi
 
+echo "ZERO_METAL_LINKAGE=PASS"
 echo "RELEASE_HYGIENE=PASS"
 ls -lh "${DIST_DIR}"
 ls -lh "${DIST_DIR}/drirc.d"
+ls -lh "${DIST_DIR}/explicit_layer.d"

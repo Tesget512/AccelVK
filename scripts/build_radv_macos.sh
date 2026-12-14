@@ -76,10 +76,11 @@ cp -f "${ROOT_DIR}"/src/winsys_ioaccel/*.h "${ROOT_DIR}"/src/winsys_ioaccel/*.c 
 cp -f "${ROOT_DIR}"/src/wsi_macos/*.m "${MESA_DIR}/src/amd/vulkan/wsi_macos/"
 
 if [ ! -f "${BUILD_DIR}/build.ninja" ]; then
-    echo "[AccelVK] Configuring headless Mesa RADV + ACO via Meson..."
+    echo "[AccelVK] Configuring headless Mesa RADV + ACO + Vulkan Overlay via Meson..."
     meson setup "${BUILD_DIR}" "${MESA_DIR}" \
         -Dllvm=disabled \
         -Dvulkan-drivers=amd \
+        -Dvulkan-layers=overlay \
         -Dgallium-drivers= \
         -Dplatforms= \
         -Dglx=disabled \
@@ -87,10 +88,15 @@ if [ ! -f "${BUILD_DIR}/build.ninja" ]; then
         -Dshared-glapi=disabled \
         -Dbuildtype=release \
         -Dwerror=false
+elif ! grep -q "libVkLayer_MESA_overlay.dylib" "${BUILD_DIR}/build.ninja"; then
+    echo "[AccelVK] Enabling Mesa Vulkan overlay layer in existing Meson build..."
+    meson configure "${BUILD_DIR}" -Dvulkan-layers=overlay
 fi
 
-echo "[AccelVK] Building libvulkan_radeon.dylib..."
-ninja -C "${BUILD_DIR}" src/amd/vulkan/libvulkan_radeon.dylib
+echo "[AccelVK] Building libvulkan_radeon.dylib & libVkLayer_MESA_overlay.dylib..."
+ninja -C "${BUILD_DIR}" \
+    src/amd/vulkan/libvulkan_radeon.dylib \
+    src/vulkan/overlay-layer/libVkLayer_MESA_overlay.dylib
 
 if [ "${1:-}" = "--with-loader" ] || [ ! -f "${VK_LOADER_BUILD}/loader/libvulkan.1.dylib" ]; then
     clone_pinned_commit "https://github.com/KhronosGroup/Vulkan-Headers.git" "${VK_HEADERS_DIR}" "${VULKAN_HEADERS_TAG}"
@@ -113,9 +119,13 @@ if [ "${1:-}" = "--with-loader" ] || [ ! -f "${VK_LOADER_BUILD}/loader/libvulkan
 fi
 
 echo "[AccelVK] Verifying zero Metal.framework linkage..."
-otool -L "${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib"
-if otool -L "${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib" | grep -qiE "Metal|MoltenVK|D3DMetal"; then
-    echo "ERROR: Unexpected Metal/MoltenVK/D3DMetal linkage detected!" >&2
-    exit 1
-fi
-echo "[AccelVK] Build OK: ${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib"
+for dylib in \
+    "${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib" \
+    "${BUILD_DIR}/src/vulkan/overlay-layer/libVkLayer_MESA_overlay.dylib"; do
+    otool -L "${dylib}"
+    if otool -L "${dylib}" | grep -qiE "Metal|MoltenVK|D3DMetal"; then
+        echo "ERROR: Unexpected Metal/MoltenVK/D3DMetal linkage detected in ${dylib}!" >&2
+        exit 1
+    fi
+done
+echo "[AccelVK] Build OK: ${BUILD_DIR}/src/amd/vulkan/libvulkan_radeon.dylib + libVkLayer_MESA_overlay.dylib"
