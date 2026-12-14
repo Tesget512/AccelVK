@@ -275,6 +275,8 @@ struct radv_ioaccel_bo {
    struct list_head global_link;
    struct list_head cache_bucket_link;
    struct list_head cache_lru_link;
+   struct list_head deferred_link;
+   uint64_t retire_seq;
 };
 
 struct radv_ioaccel_slab {
@@ -314,6 +316,8 @@ struct radv_ioaccel_submit_payload {
    uint64_t *signal_gens;
    struct radv_ioaccel_sync_state *inline_states[RADV_IOACCEL_PAYLOAD_INLINE_SIGS];
    uint64_t inline_gens[RADV_IOACCEL_PAYLOAD_INLINE_SIGS];
+   struct list_head inflight_link;
+   uint64_t submit_seq;
 };
 
 struct radv_ioaccel_backend_ops {
@@ -401,6 +405,21 @@ struct radv_ioaccel_winsys {
    pthread_mutex_t payload_pool_mtx;
    struct radv_ioaccel_submit_payload *payload_pool[RADV_IOACCEL_PAYLOAD_POOL_MAX];
    uint32_t payload_pool_count;
+
+   /* Monotonic GPU submission retirement tracking for safe deferred BO reuse/free */
+   pthread_mutex_t retire_mtx;
+   struct list_head inflight_payloads; /* strictly ascending by payload->submit_seq */
+   atomic_uint_fast64_t submit_seq;
+   atomic_uint_fast64_t completed_seq;
+
+   /* Deferred-free BO queue: BOs destroyed while GPU submissions are in-flight wait until
+    * retire_seq <= completed_seq before returning to slab / bo_cache / raw destruction.
+    */
+   pthread_mutex_t deferred_free_mtx;
+   struct list_head deferred_free_list; /* strictly non-decreasing by bo->retire_seq */
+   uint32_t deferred_free_count;
+   uint64_t deferred_free_bytes;
+   atomic_uint_fast32_t deferred_free_count_atomic;
 
    /* Pre-recorded GFX10.3 postamble IB restoring shared-ring persistent registers for Metal/WindowServer */
    struct radv_ioaccel_bo *gfx_restore_ib;
@@ -514,6 +533,10 @@ uint32_t radv_ioaccel_get_max_gfx_inflight(void);
 bool radv_ioaccel_ctx_ensure_cq(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip);
 struct radv_ioaccel_submit_payload *radv_ioaccel_payload_acquire(struct radv_ioaccel_winsys *ws);
 void radv_ioaccel_payload_release(struct radv_ioaccel_winsys *ws, struct radv_ioaccel_submit_payload *p);
+uint64_t radv_ioaccel_submit_seq_begin(struct radv_ioaccel_winsys *ws,
+                                       struct radv_ioaccel_submit_payload *payload);
+void radv_ioaccel_submit_seq_complete(struct radv_ioaccel_winsys *ws,
+                                      struct radv_ioaccel_submit_payload *payload);
 void radv_ioaccel_winsys_mark_bos_resident(struct radv_ioaccel_winsys *ws, uint64_t submitted_gen);
 
 VkResult radv_ioaccel_winsys_import_iosurface(struct radeon_winsys *_ws,

@@ -1780,6 +1780,36 @@ radv_ioaccel_mtlevent_destroy(struct radv_ioaccel_winsys *ws, const radv_ioaccel
 
 static void radv_ioaccel_bo_cache_purge(struct radv_ioaccel_winsys *ws);
 static void radv_ioaccel_slab_cache_purge(struct radv_ioaccel_winsys *ws);
+static bool radv_ioaccel_bo_wait_for_idle(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo);
+static void radv_ioaccel_reap_deferred_bos(struct radv_ioaccel_winsys *ws, bool force_all);
+
+uint64_t
+radv_ioaccel_submit_seq_begin(struct radv_ioaccel_winsys *ws,
+                              struct radv_ioaccel_submit_payload *payload)
+{
+   pthread_mutex_lock(&ws->retire_mtx);
+   uint64_t seq = atomic_load_explicit(&ws->submit_seq, memory_order_relaxed) + 1u;
+   payload->submit_seq = seq;
+   list_addtail(&payload->inflight_link, &ws->inflight_payloads);
+   atomic_store_explicit(&ws->submit_seq, seq, memory_order_release);
+   pthread_mutex_unlock(&ws->retire_mtx);
+   return seq;
+}
+
+void
+radv_ioaccel_submit_seq_complete(struct radv_ioaccel_winsys *ws,
+                                 struct radv_ioaccel_submit_payload *payload)
+{
+   pthread_mutex_lock(&ws->retire_mtx);
+   list_del(&payload->inflight_link);
+   uint64_t safe_seq = list_is_empty(&ws->inflight_payloads)
+                          ? atomic_load_explicit(&ws->submit_seq, memory_order_relaxed)
+                          : (list_first_entry(&ws->inflight_payloads,
+                                              struct radv_ioaccel_submit_payload,
+                                              inflight_link)->submit_seq - 1u);
+   atomic_store_explicit(&ws->completed_seq, safe_seq, memory_order_release);
+   pthread_mutex_unlock(&ws->retire_mtx);
+}
 
 static inline void
 bo_account_move_to_cache(struct radv_ioaccel_winsys *ws, const struct radv_ioaccel_bo *bo)
@@ -2112,6 +2142,21 @@ radv_ioaccel_buffer_create_raw(struct radv_ioaccel_winsys *ws, uint64_t size, un
       if (fprof)
          fprof_kern_ns += radv_ioaccel_prof_now_ns() - fprof_t0;
    }
+   if (!ref && atomic_load_explicit(&ws->deferred_free_count_atomic, memory_order_acquire) > 0) {
+      radv_ioaccel_reap_deferred_bos(ws, false);
+      fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
+      ref = ws->api.res_create(ws->shared, &a, sizeof(a));
+      if (fprof)
+         fprof_kern_ns += radv_ioaccel_prof_now_ns() - fprof_t0;
+   }
+   if (!ref && atomic_load_explicit(&ws->deferred_free_count_atomic, memory_order_acquire) > 0) {
+      radv_ioaccel_bo_wait_for_idle(&ws->base, NULL);
+      radv_ioaccel_reap_deferred_bos(ws, false);
+      fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
+      ref = ws->api.res_create(ws->shared, &a, sizeof(a));
+      if (fprof)
+         fprof_kern_ns += radv_ioaccel_prof_now_ns() - fprof_t0;
+   }
    if (!ref && ws->bo_cache_count > 0) {
       /* Purge idle BO reuse cache on memory pressure and retry before failing */
       radv_ioaccel_bo_cache_purge(ws);
@@ -2370,6 +2415,8 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
                            uint64_t address, struct radeon_winsys_bo **out_bo)
 {
    struct radv_ioaccel_winsys *ws = radv_ioaccel_winsys(_ws);
+
+   radv_ioaccel_reap_deferred_bos(ws, false);
 
    if (size == 0)
       size = 4096;
@@ -2735,11 +2782,8 @@ radv_ioaccel_payload_release(struct radv_ioaccel_winsys *ws, struct radv_ioaccel
 }
 
 static void
-radv_ioaccel_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+radv_ioaccel_buffer_destroy_immediate(struct radv_ioaccel_winsys *ws, struct radv_ioaccel_bo *bo)
 {
-   struct radv_ioaccel_winsys *ws = radv_ioaccel_winsys(_ws);
-   struct radv_ioaccel_bo *bo = radv_ioaccel_bo(_bo);
-
    if (bo->parent_slab) {
       struct radv_ioaccel_slab *slab = bo->parent_slab;
       struct radv_ioaccel_slab *slab_to_free = NULL;
@@ -2818,6 +2862,73 @@ radv_ioaccel_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *
    }
 
    radv_ioaccel_buffer_destroy_raw(ws, bo);
+}
+
+static void
+radv_ioaccel_reap_deferred_bos(struct radv_ioaccel_winsys *ws, bool force_all)
+{
+   if (!force_all && atomic_load_explicit(&ws->deferred_free_count_atomic, memory_order_acquire) == 0)
+      return;
+
+   struct list_head ready;
+   list_inithead(&ready);
+
+   pthread_mutex_lock(&ws->deferred_free_mtx);
+   uint64_t done_seq = atomic_load_explicit(&ws->completed_seq, memory_order_acquire);
+   list_for_each_entry_safe(struct radv_ioaccel_bo, bo, &ws->deferred_free_list, deferred_link) {
+      if (!force_all && bo->retire_seq > done_seq)
+         break;
+      list_del(&bo->deferred_link);
+      if (ws->deferred_free_count > 0)
+         ws->deferred_free_count--;
+      if (ws->deferred_free_bytes >= bo->alloc_size)
+         ws->deferred_free_bytes -= bo->alloc_size;
+      else
+         ws->deferred_free_bytes = 0;
+      list_addtail(&bo->deferred_link, &ready);
+   }
+   atomic_store_explicit(&ws->deferred_free_count_atomic, ws->deferred_free_count, memory_order_release);
+   pthread_mutex_unlock(&ws->deferred_free_mtx);
+
+   list_for_each_entry_safe(struct radv_ioaccel_bo, bo, &ready, deferred_link) {
+      list_del(&bo->deferred_link);
+      radv_ioaccel_buffer_destroy_immediate(ws, bo);
+   }
+}
+
+static void
+radv_ioaccel_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+{
+   struct radv_ioaccel_winsys *ws = radv_ioaccel_winsys(_ws);
+   struct radv_ioaccel_bo *bo = radv_ioaccel_bo(_bo);
+
+   radv_ioaccel_reap_deferred_bos(ws, false);
+
+   uint64_t done_seq = atomic_load_explicit(&ws->completed_seq, memory_order_acquire);
+   uint64_t sub_seq = atomic_load_explicit(&ws->submit_seq, memory_order_acquire);
+   if (done_seq == sub_seq ||
+       (atomic_load_explicit(&ws->device_lost, memory_order_acquire) &&
+        atomic_load_explicit(&ws->global_inflight_count, memory_order_acquire) == 0)) {
+      radv_ioaccel_buffer_destroy_immediate(ws, bo);
+      return;
+   }
+
+   pthread_mutex_lock(&ws->deferred_free_mtx);
+   sub_seq = atomic_load_explicit(&ws->submit_seq, memory_order_acquire);
+   done_seq = atomic_load_explicit(&ws->completed_seq, memory_order_acquire);
+   if (sub_seq <= done_seq ||
+       (atomic_load_explicit(&ws->device_lost, memory_order_acquire) &&
+        atomic_load_explicit(&ws->global_inflight_count, memory_order_acquire) == 0)) {
+      pthread_mutex_unlock(&ws->deferred_free_mtx);
+      radv_ioaccel_buffer_destroy_immediate(ws, bo);
+      return;
+   }
+   bo->retire_seq = sub_seq;
+   list_addtail(&bo->deferred_link, &ws->deferred_free_list);
+   ws->deferred_free_count++;
+   ws->deferred_free_bytes += bo->alloc_size;
+   atomic_store_explicit(&ws->deferred_free_count_atomic, ws->deferred_free_count, memory_order_release);
+   pthread_mutex_unlock(&ws->deferred_free_mtx);
 }
 
 static void *
@@ -3240,6 +3351,7 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
 
    radv_ioaccel_bo_wait_for_idle(_ws, NULL);
    radv_ioaccel_cs_fini_restore_ib(ws);
+   radv_ioaccel_reap_deferred_bos(ws, true);
    radv_ioaccel_bo_cache_purge(ws);
 
    for (unsigned p = 0; p < RADV_IOACCEL_SLAB_NUM_POOLS; p++) {
@@ -3275,6 +3387,8 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
    radv_ioaccel_api_unload(&ws->api);
 
    pthread_mutex_destroy(&ws->payload_pool_mtx);
+   pthread_mutex_destroy(&ws->deferred_free_mtx);
+   pthread_mutex_destroy(&ws->retire_mtx);
    pthread_mutex_destroy(&ws->shmem_pool_mtx);
    pthread_cond_destroy(&ws->global_inflight_cond);
    pthread_mutex_destroy(&ws->global_inflight_mtx);
@@ -3343,6 +3457,13 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    atomic_init(&ws->global_inflight_waiters, 0);
    pthread_mutex_init(&ws->shmem_pool_mtx, NULL);
    pthread_mutex_init(&ws->payload_pool_mtx, NULL);
+   pthread_mutex_init(&ws->retire_mtx, NULL);
+   list_inithead(&ws->inflight_payloads);
+   atomic_init(&ws->submit_seq, 0);
+   atomic_init(&ws->completed_seq, 0);
+   pthread_mutex_init(&ws->deferred_free_mtx, NULL);
+   list_inithead(&ws->deferred_free_list);
+   atomic_init(&ws->deferred_free_count_atomic, 0);
 
    if (!radv_ioaccel_api_load(&ws->api))
       goto fail;

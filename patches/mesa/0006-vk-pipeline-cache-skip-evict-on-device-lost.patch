@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+# AccelVK Mesa Patch 0006: Skip disk_cache_remove when device is lost
+#
+# Scope:
+# - Guard disk_cache_remove() in vk_pipeline_cache_lookup_object() with
+#   vk_device_check_status() == VK_SUCCESS so GPU reset / VK_ERROR_DEVICE_LOST
+#   shader upload failures do not evict healthy multi-file disk cache entries.
+
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 225ba3a..a359082 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -382,10 +382,12 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
+                return vk_pipeline_cache_insert_object(cache, object);
+             }
+ 
+-            /* Deserialization failed, there is likely an issue with the disk
+-             * cache entry, just remove it.
++            /* Deserialization failed. Avoid evicting valid disk cache entries
++             * when deserialization fails due to GPU device loss (e.g. shader
++             * upload failure after a GPU reset).
+              */
+-            disk_cache_remove(disk_cache, cache_key);
++            if (!cache->base.device || vk_device_check_status(cache->base.device) == VK_SUCCESS)
++               disk_cache_remove(disk_cache, cache_key);
+          }
+       }
+ 
