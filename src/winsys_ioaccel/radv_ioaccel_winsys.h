@@ -291,6 +291,12 @@ struct radv_ioaccel_slab {
 #define RADV_IOACCEL_SHMEM_POOL_MAX 192u
 #define RADV_IOACCEL_PAYLOAD_POOL_MAX 128u
 #define RADV_IOACCEL_PAYLOAD_INLINE_SIGS 4u
+#define RADV_IOACCEL_MTLEVENT_POOL_MAX 128u
+
+typedef struct {
+   radv_ioaccel_mtlevent_t ev;
+   uint64_t last_val;
+} radv_ioaccel_mtlevent_pool_entry_t;
 
 typedef struct {
    uint32_t id;
@@ -406,6 +412,14 @@ struct radv_ioaccel_winsys {
    struct radv_ioaccel_submit_payload *payload_pool[RADV_IOACCEL_PAYLOAD_POOL_MAX];
    uint32_t payload_pool_count;
 
+   /* Reusable retired IOAccelMTLEvent handle pool (eliminates per-sync sel=13/14 traps
+    * and unblocks serial GCD ioAccelCommandQueueBlockFenceCallback).
+    */
+   pthread_mutex_t mtlevent_pool_mtx;
+   radv_ioaccel_mtlevent_pool_entry_t mtlevent_pool[RADV_IOACCEL_MTLEVENT_POOL_MAX];
+   uint32_t mtlevent_pool_head;
+   uint32_t mtlevent_pool_count;
+
    /* Monotonic GPU submission retirement tracking for safe deferred BO reuse/free */
    pthread_mutex_t retire_mtx;
    struct list_head inflight_payloads; /* strictly ascending by payload->submit_seq */
@@ -517,6 +531,12 @@ bool radv_ioaccel_api_load(radv_ioaccel_api_t *api);
 void radv_ioaccel_api_unload(radv_ioaccel_api_t *api);
 IOReturn radv_ioaccel_mtlevent_create(struct radv_ioaccel_winsys *ws, radv_ioaccel_mtlevent_t *out_ev);
 IOReturn radv_ioaccel_mtlevent_destroy(struct radv_ioaccel_winsys *ws, const radv_ioaccel_mtlevent_t *ev);
+bool radv_ioaccel_mtlevent_acquire(struct radv_ioaccel_winsys *ws,
+                                   radv_ioaccel_mtlevent_t *out_ev,
+                                   uint64_t *out_last_val);
+void radv_ioaccel_mtlevent_release(struct radv_ioaccel_winsys *ws,
+                                   const radv_ioaccel_mtlevent_t *ev,
+                                   uint64_t last_val);
 
 extern const struct vk_sync_type radv_ioaccel_sync_type;
 struct radv_ioaccel_sync_state *radv_ioaccel_sync_get_state_ref(struct vk_sync *sync);

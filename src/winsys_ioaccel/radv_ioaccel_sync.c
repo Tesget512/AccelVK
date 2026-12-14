@@ -68,7 +68,7 @@ radv_ioaccel_sync_state_unref(struct radv_ioaccel_sync_state *st)
       return;
    if (atomic_fetch_sub(&st->refcount, 1) == 1) {
       if (st->has_ev && st->ws)
-         radv_ioaccel_mtlevent_destroy(st->ws, &st->ev);
+         radv_ioaccel_mtlevent_release(st->ws, &st->ev, st->ev_val);
       pthread_cond_destroy(&st->cond);
       pthread_mutex_destroy(&st->mtx);
       free(st);
@@ -158,15 +158,17 @@ radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, struct 
    if (!ws)
       return false;
 
-   /* Create kernel MTLEvent outside st->mtx so ioctl never stalls concurrent waiters */
+   /* Acquire/create kernel MTLEvent outside st->mtx so ioctl never stalls concurrent waiters */
    radv_ioaccel_mtlevent_t ev;
-   if (radv_ioaccel_mtlevent_create(ws, &ev) != kIOReturnSuccess)
+   uint64_t ev_val = 0;
+   if (!radv_ioaccel_mtlevent_acquire(ws, &ev, &ev_val))
       return false;
 
    bool destroy_dup = false;
    pthread_mutex_lock(&st->mtx);
    if (!st->has_ev) {
       st->ev = ev;
+      st->ev_val = ev_val;
       st->ws = ws;
       st->has_ev = true;
       atomic_store_explicit(&st->has_ev_ready, true, memory_order_release);
@@ -176,7 +178,7 @@ radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, struct 
    bool ok = st->has_ev;
    pthread_mutex_unlock(&st->mtx);
    if (destroy_dup)
-      radv_ioaccel_mtlevent_destroy(ws, &ev);
+      radv_ioaccel_mtlevent_release(ws, &ev, ev_val);
    return ok;
 }
 

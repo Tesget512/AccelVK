@@ -1776,6 +1776,55 @@ radv_ioaccel_mtlevent_destroy(struct radv_ioaccel_winsys *ws, const radv_ioaccel
    return IOConnectCallScalarMethod(conn, 14u, &scalar, 1u, NULL, NULL);
 }
 
+bool
+radv_ioaccel_mtlevent_acquire(struct radv_ioaccel_winsys *ws,
+                              radv_ioaccel_mtlevent_t *out_ev,
+                              uint64_t *out_last_val)
+{
+   pthread_mutex_lock(&ws->mtlevent_pool_mtx);
+   if (ws->mtlevent_pool_count > 0) {
+      radv_ioaccel_mtlevent_pool_entry_t e = ws->mtlevent_pool[ws->mtlevent_pool_head];
+      ws->mtlevent_pool_head = (ws->mtlevent_pool_head + 1u) % RADV_IOACCEL_MTLEVENT_POOL_MAX;
+      ws->mtlevent_pool_count--;
+      pthread_mutex_unlock(&ws->mtlevent_pool_mtx);
+      *out_ev = e.ev;
+      *out_last_val = e.last_val;
+      return true;
+   }
+   pthread_mutex_unlock(&ws->mtlevent_pool_mtx);
+
+   if (radv_ioaccel_mtlevent_create(ws, out_ev) == kIOReturnSuccess) {
+      *out_last_val = 0;
+      return true;
+   }
+   return false;
+}
+
+void
+radv_ioaccel_mtlevent_release(struct radv_ioaccel_winsys *ws,
+                              const radv_ioaccel_mtlevent_t *ev,
+                              uint64_t last_val)
+{
+   if (!ws || !ev || ev->event_name == 0)
+      return;
+
+   if (!atomic_load_explicit(&ws->device_lost, memory_order_acquire) &&
+       last_val < (UINT64_MAX - 1024ULL)) {
+      pthread_mutex_lock(&ws->mtlevent_pool_mtx);
+      if (ws->mtlevent_pool_count < RADV_IOACCEL_MTLEVENT_POOL_MAX) {
+         uint32_t tail = (ws->mtlevent_pool_head + ws->mtlevent_pool_count) % RADV_IOACCEL_MTLEVENT_POOL_MAX;
+         ws->mtlevent_pool[tail].ev = *ev;
+         ws->mtlevent_pool[tail].last_val = last_val;
+         ws->mtlevent_pool_count++;
+         pthread_mutex_unlock(&ws->mtlevent_pool_mtx);
+         return;
+      }
+      pthread_mutex_unlock(&ws->mtlevent_pool_mtx);
+   }
+
+   radv_ioaccel_mtlevent_destroy(ws, ev);
+}
+
 /* Buffer management */
 
 static void radv_ioaccel_bo_cache_purge(struct radv_ioaccel_winsys *ws);
@@ -3378,6 +3427,16 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
    ws->payload_pool_count = 0;
    pthread_mutex_unlock(&ws->payload_pool_mtx);
 
+   pthread_mutex_lock(&ws->mtlevent_pool_mtx);
+   for (uint32_t i = 0; i < ws->mtlevent_pool_count; i++) {
+      uint32_t idx = (ws->mtlevent_pool_head + i) % RADV_IOACCEL_MTLEVENT_POOL_MAX;
+      if (ws->mtlevent_pool[idx].ev.event_name != 0)
+         radv_ioaccel_mtlevent_destroy(ws, &ws->mtlevent_pool[idx].ev);
+   }
+   ws->mtlevent_pool_head = 0;
+   ws->mtlevent_pool_count = 0;
+   pthread_mutex_unlock(&ws->mtlevent_pool_mtx);
+
    if (ws->shared)
       CFRelease(ws->shared);
    if (ws->dev)
@@ -3387,6 +3446,7 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
    radv_ioaccel_api_unload(&ws->api);
 
    pthread_mutex_destroy(&ws->payload_pool_mtx);
+   pthread_mutex_destroy(&ws->mtlevent_pool_mtx);
    pthread_mutex_destroy(&ws->deferred_free_mtx);
    pthread_mutex_destroy(&ws->retire_mtx);
    pthread_mutex_destroy(&ws->shmem_pool_mtx);
@@ -3457,6 +3517,7 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    atomic_init(&ws->global_inflight_waiters, 0);
    pthread_mutex_init(&ws->shmem_pool_mtx, NULL);
    pthread_mutex_init(&ws->payload_pool_mtx, NULL);
+   pthread_mutex_init(&ws->mtlevent_pool_mtx, NULL);
    pthread_mutex_init(&ws->retire_mtx, NULL);
    list_inithead(&ws->inflight_payloads);
    atomic_init(&ws->submit_seq, 0);
