@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: MIT
+# AccelVK Mesa Patch 0004: macOS GFX10.3+ hardware ray tracing & lower-half 48-bit GPUVM VA
+#
+# Scope:
+# - Keep canonical lower-half 48-bit user VAs (bits [63:48] == 0x0000) in ACO HW_REG_FLAT_SCR_HI
+#   and NIR BVH build_node_to_addr() instead of OR-ing 0xffffull << 48
+# - Enable native image_bvh64_intersect_ray by default on macOS GFX10.3+ with
+#   ACCELVK_DISABLE_RT=1 and ACCELVK_SW_RT=1 escape hatches
+# - Propagate compile_rt_prolog OOM errors cleanly and trampoline radv_CreateRayTracingPipelinesKHR
+#   onto an 8 MiB stack when invoked on a small macOS non-main pthread (< 4 MiB)
+
+diff --git a/src/amd/compiler/aco_lower_to_hw_instr.cpp b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+index ac9d3f1..d060129 100644
+--- a/src/amd/compiler/aco_lower_to_hw_instr.cpp
++++ b/src/amd/compiler/aco_lower_to_hw_instr.cpp
+@@ -2270,7 +2270,15 @@ hw_init_scratch(Builder& bld, Definition def, Operand scratch_addr, Operand scra
+    /* Since we know what the high 16 bits of scratch_hi is, we can set all the high 16
+     * bits in the same instruction that we add the carry.
+     */
++#ifdef __APPLE__
++   /* macOS AMDRadeonX6000 GPUVM allocates all user VAs in the lower half (< 1 TiB,
++    * bits [63:48] == 0x0000). Clear SWIZZLE_ENABLE (bit 31) via 0x80000000u while
++    * preserving the carry from s_add_u32 so HW_REG_FLAT_SCR_HI stays canonical.
++    */
++   Operand hi_add = Operand::c32(0x00000000u - S_008F04_SWIZZLE_ENABLE_GFX6(1));
++#else
+    Operand hi_add = Operand::c32(0xffff0000 - S_008F04_SWIZZLE_ENABLE_GFX6(1));
++#endif
+    Operand scratch_addr_lo(scratch_addr.physReg(), s1);
+    Operand scratch_addr_hi(scratch_addr_lo.physReg().advance(4), s1);
+ 
+diff --git a/src/amd/vulkan/nir/radv_nir_rt_common.c b/src/amd/vulkan/nir/radv_nir_rt_common.c
+index 6bebb4a..a04f39d 100644
+--- a/src/amd/vulkan/nir/radv_nir_rt_common.c
++++ b/src/amd/vulkan/nir/radv_nir_rt_common.c
+@@ -411,9 +411,15 @@ build_node_to_addr(const struct radv_compiler_info *compiler_info, nir_builder *
+ {
+    nir_def *addr = skip_type_and ? node : nir_iand_imm(b, node, ~7ull);
+    addr = nir_ishl_imm(b, addr, 3);
++#ifdef __APPLE__
++   /* macOS AMDRadeonX6000 GPUVM allocates all user VAs in the lower half (< 1 TiB, bit 47 = 0);
++    * OR-ing 0xffffull << 48 produces non-canonical addresses and wedges BVH traversal. */
++   return addr;
++#else
+    /* Assumes everything is in the top half of address space, which is true in
+     * GFX9+ for now. */
+    return compiler_info->ac->gfx_level >= GFX9 ? nir_ior_imm(b, addr, 0xffffull << 48) : addr;
++#endif
+ }
+ 
+ nir_def *
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 46c3dbc..7fe756d 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -299,6 +299,18 @@ radv_is_rt_wave64_enabled(const struct radv_physical_device *pdev)
+ bool
+ radv_enable_rt(const struct radv_physical_device *pdev)
+ {
++#ifdef __APPLE__
++   /* Hardware ray tracing (image_bvh64_intersect_ray) is enabled by default on
++    * macOS GFX10.3+ after verifying lower-half FLAT_SCR_HI + BVH node addressing
++    * across Compute, Fragment, and GravityMark Vulkan/D3D12 RT workloads.
++    * Set ACCELVK_DISABLE_RT=1 to disable RT extensions cleanly, or
++    * ACCELVK_SW_RT=1 / RADV_EXPERIMENTAL=emulate_rt for software BVH traversal.
++    */
++   const char *dis_rt = getenv("ACCELVK_DISABLE_RT");
++   if (dis_rt && dis_rt[0] == '1')
++      return false;
++#endif
++
+    if (!pdev->info.compiler_info.has_image_bvh_intersect_ray && !radv_emulate_rt(pdev))
+       return false;
+ 
+@@ -315,6 +327,21 @@ radv_emulate_rt(const struct radv_physical_device *pdev)
+    if (instance->experimental_flags & RADV_EXPERIMENTAL_EMULATE_RT)
+       return true;
+ 
++#ifdef __APPLE__
++   /* Native GFX10.3 hardware image_bvh64_intersect_ray executes cleanly on
++    * macOS AMDRadeonX6000.kext once 48-bit node addresses clear bits [63:48]
++    * (see radv_nir_rt_common.c:build_node_to_addr). Default to hardware RT on
++    * RT-capable GPUs and keep shader BVH traversal available via
++    * ACCELVK_SW_RT=1 or RADV_EXPERIMENTAL=emulate_rt.
++    */
++   if (pdev->info.compiler_info.has_image_bvh_intersect_ray) {
++      const char *sw_rt = getenv("ACCELVK_SW_RT");
++      if (sw_rt && sw_rt[0] == '1')
++         return true;
++      return false;
++   }
++#endif
++
+    /* Do not force emulated RT on GPUs that have native support. */
+    return !pdev->info.compiler_info.has_image_bvh_intersect_ray && pdev->drirc.features.emulate_rt;
+ }
+diff --git a/src/amd/vulkan/radv_pipeline_rt.c b/src/amd/vulkan/radv_pipeline_rt.c
+index b6dbe23..1ca602d 100644
+--- a/src/amd/vulkan/radv_pipeline_rt.c
++++ b/src/amd/vulkan/radv_pipeline_rt.c
+@@ -29,6 +29,10 @@
+ #include "aco_interface.h"
+ #include "radv_shader.h"
+ 
++#ifdef __APPLE__
++#include <pthread.h>
++#endif
++
+ struct rt_handle_hash_entry {
+    uint32_t key;
+    char hash[BLAKE3_KEY_LEN];
+@@ -1088,7 +1092,7 @@ postprocess_rt_config(struct ac_shader_config *config, const struct radeon_info
+    config->rsrc3 = (config->rsrc3 & C_00B8A0_SHARED_VGPR_CNT) | S_00B8A0_SHARED_VGPR_CNT(config->num_shared_vgprs / 8);
+ }
+ 
+-static void
++static VkResult
+ compile_rt_prolog(struct radv_device *device, struct radv_ray_tracing_pipeline *pipeline)
+ {
+    const bool uses_descriptor_heap = pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+@@ -1110,6 +1114,8 @@ compile_rt_prolog(struct radv_device *device, struct radv_ray_tracing_pipeline *
+ 
+    pipeline->prolog = radv_compile_rt_prolog(device, &prolog_stage, &debug);
+    ralloc_free(prolog_stage.nir);
++   if (!pipeline->prolog)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+    bool has_traversal = !!pipeline->base.base.shaders[MESA_SHADER_INTERSECTION];
+ 
+@@ -1159,6 +1165,7 @@ compile_rt_prolog(struct radv_device *device, struct radv_ray_tracing_pipeline *
+ 
+    pipeline->prolog->max_waves = radv_get_max_waves(device, config, &pipeline->prolog->info);
+    pipeline->prolog->info.push_constant_size = push_constant_size;
++   return VK_SUCCESS;
+ }
+ 
+ void
+@@ -1434,7 +1441,9 @@ radv_rt_pipeline_create(VkDevice _device, VkPipelineCache _cache, const VkRayTra
+ 
+    if (!(pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
+       compute_rt_stack_size(pCreateInfo, pipeline);
+-      compile_rt_prolog(device, pipeline);
++      result = compile_rt_prolog(device, pipeline);
++      if (result != VK_SUCCESS)
++         goto fail;
+    }
+ 
+    /* write shader VAs into group handles */
+@@ -1483,11 +1492,11 @@ radv_destroy_ray_tracing_pipeline(struct radv_device *device, struct radv_ray_tr
+       radv_shader_unref(device, pipeline->base.base.shaders[MESA_SHADER_INTERSECTION]);
+ }
+ 
+-VKAPI_ATTR VkResult VKAPI_CALL
+-radv_CreateRayTracingPipelinesKHR(VkDevice _device, VkDeferredOperationKHR deferredOperation,
+-                                  VkPipelineCache pipelineCache, uint32_t count,
+-                                  const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
+-                                  const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
++static VkResult
++radv_create_rt_pipelines_impl(VkDevice _device, VkDeferredOperationKHR deferredOperation,
++                              VkPipelineCache pipelineCache, uint32_t count,
++                              const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
++                              const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
+ {
+    VkResult result = VK_SUCCESS;
+ 
+@@ -1518,6 +1527,63 @@ radv_CreateRayTracingPipelinesKHR(VkDevice _device, VkDeferredOperationKHR defer
+    return result;
+ }
+ 
++#ifdef __APPLE__
++struct radv_rt_pipeline_create_args {
++   VkDevice device;
++   VkDeferredOperationKHR deferredOperation;
++   VkPipelineCache pipelineCache;
++   uint32_t count;
++   const VkRayTracingPipelineCreateInfoKHR *pCreateInfos;
++   const VkAllocationCallbacks *pAllocator;
++   VkPipeline *pPipelines;
++   VkResult result;
++};
++
++static void *
++radv_create_rt_pipelines_thread(void *arg)
++{
++   struct radv_rt_pipeline_create_args *a = arg;
++   a->result = radv_create_rt_pipelines_impl(a->device, a->deferredOperation, a->pipelineCache, a->count,
++                                             a->pCreateInfos, a->pAllocator, a->pPipelines);
++   return NULL;
++}
++#endif
++
++VKAPI_ATTR VkResult VKAPI_CALL
++radv_CreateRayTracingPipelinesKHR(VkDevice _device, VkDeferredOperationKHR deferredOperation,
++                                  VkPipelineCache pipelineCache, uint32_t count,
++                                  const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
++                                  const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
++{
++#ifdef __APPLE__
++   if (pthread_get_stacksize_np(pthread_self()) < 4u * 1024u * 1024u) {
++      struct radv_rt_pipeline_create_args args = {
++         .device = _device,
++         .deferredOperation = deferredOperation,
++         .pipelineCache = pipelineCache,
++         .count = count,
++         .pCreateInfos = pCreateInfos,
++         .pAllocator = pAllocator,
++         .pPipelines = pPipelines,
++         .result = VK_ERROR_OUT_OF_HOST_MEMORY,
++      };
++      pthread_attr_t attr;
++      if (pthread_attr_init(&attr) == 0) {
++         pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
++         pthread_t th;
++         int rc = pthread_create(&th, &attr, radv_create_rt_pipelines_thread, &args);
++         pthread_attr_destroy(&attr);
++         if (rc == 0) {
++            pthread_join(th, NULL);
++            return args.result;
++         }
++      }
++   }
++#endif
++   return radv_create_rt_pipelines_impl(_device, deferredOperation, pipelineCache, count, pCreateInfos, pAllocator,
++                                        pPipelines);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ radv_GetRayTracingShaderGroupHandlesKHR(VkDevice device, VkPipeline _pipeline, uint32_t firstGroup, uint32_t groupCount,
+                                         size_t dataSize, void *pData)

@@ -1,0 +1,23 @@
+# AccelVK Upstream Mesa Patch Series (`patches/mesa/`)
+
+- **License**: Upstream Mesa **MIT** license (each patch file carries `SPDX-License-Identifier: MIT`).
+- **Pinned Upstream Base**: Mesa commit `237a6ae3ac5b6217c9011d62b8f04e042ec51674` (configured in `scripts/build_radv_macos.sh`).
+- **Application**: `scripts/build_radv_macos.sh` automatically applies `patches/mesa/*.patch` in lexicographical (`LC_ALL=C`) order, distinguishing unapplied (`git apply --check`), already-applied (`git apply --reverse --check`), and conflicting/partially mismatched patches (exits non-zero naming the failing patch).
+
+## Ordered Patch Index
+
+| Order | Patch File | Files | Responsibility | Independent Removal / Notes |
+|---|---|---:|---|---|
+| `0001` | `0001-darwin-build-platform-stubs-and-macho-entrypoints.patch` | 15 | Darwin Meson build & DRM stubs (`libdrm_amdgpu`/`ac_linux_drm.c`/RDP/UMR/ftrace RMV guards, `-DHAVE_TSERVER`), Mach-O x86_64 weak entrypoint jump stubs & signed `int32_t` JMP trampoline detection, 8 MiB macOS `thrd_create` stack, and `dladdr`-based portable `drirc.d` lookup | Base platform layer; disjoint from all higher patches (0 shared files) |
+| `0002` | `0002-radv-ioaccel-winsys-and-wsi-macos-integration.patch` | 13 | Wires `winsys/ioaccel` & zero-Metal `wsi_macos` into RADV (`meson.build` + IOKit/IOSurface/QuartzCore frameworks), IOAccelerator physical device enumeration, winsys creation, heap/device-lost/calibrated-timestamp hooks, honest capability reporting (`has_sparse=false`, mesh-without-task, no DRM/dma_buf), deterministic shader-cache UUID, opaque swapchain alpha=1.0 meta blit, <=256 KiB `vkAllocateMemory` slab alignment, and `ACCELVK_FRAME_PROF` PSO hooks | Core AccelVK winsys/WSI glue; shares `radv_physical_device.c` (with `0004`) and `radv_device.c` (with `0005`) with >150-line hunk separation |
+| `0003` | `0003-radv-macos-shared-gfx-ring-preamble.patch` | 2 | macOS `AMDRadeonX6000.kext` shared `[00] HWChannel: GFX` preamble hygiene (`ac_cmdbuf.c` preserves kernel/Metal SPI/TA border-color/line-stipple defaults and programs `PGM_HI_ES/LS`; `radv_queue.c` skips `PKT3_CONTEXT_CONTROL`) | Self-contained PM4 shared-ring layer; independently reversible (`git apply --reverse`) |
+| `0004` | `0004-radv-macos-hardware-rt-and-lower-half-va.patch` | 4 | Native GFX10.3+ hardware ray tracing on macOS: canonical lower-half 48-bit VA in ACO `FLAT_SCR_HI` and NIR `build_node_to_addr()`, default hardware RT enable with `ACCELVK_DISABLE_RT=1`/`ACCELVK_SW_RT=1`, RT prolog OOM propagation, and 8 MiB stack trampoline for `radv_CreateRayTracingPipelinesKHR` | Self-contained RT layer; independently reversible (`git apply --reverse`) |
+| `0005` | `0005-radv-macos-batched-sdma-shader-upload.patch` | 5 | Defaults macOS shader arenas to Private VRAM (`shader_use_invisible_vram`, opt-out `ACCELVK_NO_DMASHADERS=1`) and adds lazy batched SDMA shader upload (`1 MiB / 256 shaders` per submit, opt-out `ACCELVK_NO_SHADER_UPLOAD_BATCH=1`) with flush barriers in `radv_shader.c` and `radv_queue.c` | Self-contained performance optimization; independently reversible (`git apply --reverse`) |
+
+Total coverage: **36 unique upstream Mesa files** (`+978 / -77` lines, zero line-level overlap across patches).
+
+## Upstream Mesa Upgrade Workflow
+
+1. Update `MESA_COMMIT` in `scripts/build_radv_macos.sh`.
+2. Rebase and verify each patch sequentially in order (`0001` -> `0005`) against a clean detached worktree of the new upstream commit.
+3. Verify byte-for-byte equivalence between the cleanly patched worktree and `third_party/mesa`, then run `./scripts/build_radv_macos.sh --with-loader`, `./scripts/package_release.sh`, and Gates 1–5G.

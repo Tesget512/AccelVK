@@ -180,5 +180,5 @@ export ACCELVK_INFO_LOG=1
 ## Licensing & Clean-Room Compliance
 
 - **Self-Authored Code (`src/`, `probes/`, `scripts/`, `Makefile`)**: Licensed under **GNU General Public License v3.0 only (`GPL-3.0-only`)**. See [LICENSE](LICENSE).
-- **Upstream Mesa Patch (`patches/mesa/0001-radv-macos-ioaccel-winsys.patch`)**: Licensed under upstream Mesa's **MIT** license (unidirectionally compatible with GPL-3.0). Combined binary distributions (`libvulkan_radeon.dylib`) are distributed under **GPL-3.0-only**.
+- **Upstream Mesa Patch Series (`patches/mesa/0001-*.patch` – `0005-*.patch`, see [patches/mesa/README.md](patches/mesa/README.md))**: Licensed under upstream Mesa's **MIT** license (unidirectionally compatible with GPL-3.0). Combined binary distributions (`libvulkan_radeon.dylib`) are distributed under **GPL-3.0-only**.
 - **Clean-Room Interoperability Policy**: All code in AccelVK is developed strictly from public AMD ISA/PM4 documentation, upstream MIT-licensed Mesa, and objective ABI interoperability facts. No Apple closed-source decompiled code or incompatible/restricted-license third-party code is included, and no macOS system files, kexts, SIP protections, or entitlements are modified or bypassed. See [AGENTS.md](AGENTS.md).

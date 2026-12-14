@@ -12,7 +12,7 @@ This document summarizes the architecture, hardware contracts, and synchronizati
 | `src/winsys_ioaccel/radv_ioaccel_cs.c` | PM4 / SDMA IB recording, GFX10.3 IB1 `CHAIN=1` chaining with `PRE_ENA`, `IOAccelCommandQueueSubmitCommandBuffers` submission, 64-entry shmem pool, per-context `rsrc_*` scratch reuse, pure-sync async NOP IB relay, generation-dispatched Metal shared-ring restore postamble IB | `GPL-3.0-only` |
 | `src/winsys_ioaccel/radv_ioaccel_sync.c` | Native `VK_SYNC_FEATURE_BINARY \| TIMELINE \| WAIT_PENDING` `vk_sync` backed by 64-bit `IOAccelMTLEvent` (`sel 13/14`) and CPU `pthread_cond` wakeups | `GPL-3.0-only` |
 | `src/wsi_macos/radv_wsi_macos.m` | Zero-Metal `VK_KHR_surface` + `VK_EXT_metal_surface` + `VK_KHR_swapchain` + `VK_KHR/EXT_surface_maintenance1` + `VK_KHR/EXT_swapchain_maintenance1` + `VK_KHR_present_id` + `VK_KHR_present_wait` over zero-copy GPU-direct `IOSurface` (`type=0x82`) and a persistent per-surface `CALayer` sublayer | `GPL-3.0-only` |
-| `patches/mesa/0001-radv-macos-ioaccel-winsys.patch` | Minimal upstream Mesa hooks enabling Darwin RADV+ACO builds, `winsys/ioaccel`, `wsi_macos`, default `dmashaders` VRAM shader upload, default GFX10.3+ hardware RT (`image_bvh64_intersect_ray`), lower-half canonical `FLAT_SCR_HI`, and macOS shared-ring preamble hygiene | `MIT` (upstream Mesa) |
+| `patches/mesa/0001-*.patch` – `0005-*.patch` ([index](../patches/mesa/README.md)) | Layered upstream Mesa patch series: `0001` Darwin build/DRM stubs/Mach-O entrypoints/8 MiB stack/`drirc.d`, `0002` `winsys/ioaccel` & `wsi_macos` integration, `0003` shared GFX ring preamble hygiene, `0004` GFX10.3+ hardware RT & lower-half 48-bit VA, `0005` Private VRAM shader upload & lazy batched SDMA coalescing | `MIT` (upstream Mesa) |
 
 ---
 

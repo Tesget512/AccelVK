@@ -13,9 +13,9 @@ VK_LOADER_BUILD="${ROOT_DIR}/build/vulkan-loader"
 VK_SDK_STAGE="${ROOT_DIR}/build/vulkan-sdk"
 VENV_DIR="${ROOT_DIR}/build/venv"
 GLSLANG_DIR="${ROOT_DIR}/build/tools/glslang"
-PATCH_FILE="${ROOT_DIR}/patches/mesa/0001-radv-macos-ioaccel-winsys.patch"
+PATCH_DIR="${ROOT_DIR}/patches/mesa"
 
-# Pinned upstream revisions verified with patches/mesa/0001-radv-macos-ioaccel-winsys.patch
+# Pinned upstream revisions verified with patches/mesa/*.patch (see patches/mesa/README.md)
 MESA_COMMIT="${ACCELVK_MESA_COMMIT:-237a6ae3ac5b6217c9011d62b8f04e042ec51674}"
 VULKAN_HEADERS_TAG="${ACCELVK_VK_HEADERS_TAG:-v1.4.370}"
 VULKAN_LOADER_COMMIT="${ACCELVK_VK_LOADER_COMMIT:-bf0cf9b0c9e662d25f17bc4f00e2ffeef2944d07}"
@@ -39,12 +39,35 @@ clone_pinned_commit() {
 
 clone_pinned_commit "https://gitlab.freedesktop.org/mesa/mesa.git" "${MESA_DIR}" "${MESA_COMMIT}"
 
-if git -C "${MESA_DIR}" apply --check "${PATCH_FILE}" 2>/dev/null; then
-    echo "[AccelVK] Applying ${PATCH_FILE}..."
-    git -C "${MESA_DIR}" apply "${PATCH_FILE}"
-else
-    echo "[AccelVK] Mesa macOS patch already applied (skipping)."
-fi
+apply_mesa_patches() {
+    local patch_files=()
+    local patch_file base
+    while IFS= read -r patch_file; do
+        patch_files+=("${patch_file}")
+    done < <(LC_ALL=C find "${PATCH_DIR}" -maxdepth 1 -type f -name '*.patch' | LC_ALL=C sort)
+
+    if [ "${#patch_files[@]}" -eq 0 ]; then
+        echo "ERROR: No Mesa patches found in ${PATCH_DIR}" >&2
+        exit 1
+    fi
+
+    for patch_file in "${patch_files[@]}"; do
+        base="$(basename "${patch_file}")"
+        if git -C "${MESA_DIR}" apply --check "${patch_file}" 2>/dev/null; then
+            echo "[AccelVK] Applying Mesa patch ${base}..."
+            git -C "${MESA_DIR}" apply "${patch_file}"
+        elif git -C "${MESA_DIR}" apply --reverse --check "${patch_file}" 2>/dev/null; then
+            echo "[AccelVK] Mesa patch already applied (skipping): ${base}"
+        else
+            echo "ERROR: Mesa patch conflict or partial mismatch in ${base}" >&2
+            echo "       Neither forward (--check) nor reverse (--reverse --check) apply succeeded." >&2
+            git -C "${MESA_DIR}" apply --check "${patch_file}" >&2 || true
+            exit 1
+        fi
+    done
+}
+
+apply_mesa_patches
 
 echo "[AccelVK] Syncing src/winsys_ioaccel & src/wsi_macos into Mesa tree..."
 mkdir -p "${MESA_DIR}/src/amd/vulkan/winsys/ioaccel" "${MESA_DIR}/src/amd/vulkan/wsi_macos"

@@ -180,5 +180,5 @@ export ACCELVK_INFO_LOG=1
 ## 开源协议与 Clean-Room 合规声明
 
 - **全部自研代码（`src/`、`probes/`、`scripts/`、`Makefile`）**：严格采用 **GNU General Public License v3.0 only（`GPL-3.0-only`）** 开源，详见 [LICENSE](LICENSE)。
-- **上游 Mesa 补丁（`patches/mesa/0001-radv-macos-ioaccel-winsys.patch`）**：沿用上游 Mesa 的 **MIT** 协议（与 GPL-3.0 单向兼容）；编译产出的完整动态库（`libvulkan_radeon.dylib`）整体按 **`GPL-3.0-only`** 分发。
+- **上游 Mesa 分层补丁序列（`patches/mesa/0001-*.patch` – `0005-*.patch`，详见 [patches/mesa/README.md](patches/mesa/README.md)）**：沿用上游 Mesa 的 **MIT** 协议（与 GPL-3.0 单向兼容）；编译产出的完整动态库（`libvulkan_radeon.dylib`）整体按 **`GPL-3.0-only`** 分发。
 - **Clean-Room 互操作性规范**：本仓库所有代码均严格基于公开 AMD ISA/PM4 手册、MIT 许可上游 Mesa 与客观 ABI 互操作事实独立实现，不包含任何 Apple 闭源反编译代码或受限许可证第三方代码，且绝不修改 macOS 系统文件、内核扩展、SIP 或权限签名机制，详见 [AGENTS.md](AGENTS.md)。

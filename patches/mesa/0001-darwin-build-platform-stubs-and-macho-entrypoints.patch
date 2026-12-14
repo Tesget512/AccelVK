@@ -1,0 +1,451 @@
+# SPDX-License-Identifier: MIT
+# AccelVK Mesa Patch 0001: Darwin build system, DRM stubs, Mach-O entrypoints, thread stack & drirc
+#
+# Scope:
+# - Disable Linux-only libdrm_amdgpu, ac_linux_drm.c, RDP, UMR & ftrace RMV hooks on Darwin
+# - Enable -DHAVE_TSERVER for addrlib/amd_common and -DVK_USE_PLATFORM_METAL_EXT for WSI ABI
+# - Implement Mach-O x86_64 weak entrypoint jump stubs & signed int32_t JMP trampoline detection
+# - Raise c11 thrd_create pthread stack to 8 MiB on macOS (avoids 512 KiB default stack overflow)
+# - Resolve portable bundle-adjacent drirc.d via dladdr() in xmlconfig.c
+
+diff --git a/meson.build b/meson.build
+index f254dfd..9120741 100644
+--- a/meson.build
++++ b/meson.build
+@@ -789,10 +789,14 @@ _libdrm_checks = {
+   },
+   'amdgpu': {
+     'version': '2.4.133',
+-    'enabled': (with_amd_vk and not with_platform_windows) or with_gallium_radeonsi,
++    'enabled': (with_amd_vk and not with_platform_windows and host_machine.system() != 'darwin') or with_gallium_radeonsi,
+   },
+ }
+ 
++if host_machine.system() == 'darwin' and with_amd_vk
++  pre_args += '-DVK_USE_PLATFORM_METAL_EXT'
++endif
++
+ # Loop over the enables versions and get the highest libdrm requirement for all
+ # active drivers.
+ _drm_blame = ''
+diff --git a/src/amd/addrlib/meson.build b/src/amd/addrlib/meson.build
+index 35ac568..14656da 100644
+--- a/src/amd/addrlib/meson.build
++++ b/src/amd/addrlib/meson.build
+@@ -50,6 +50,9 @@ files_addrlib = files(
+ 
+ # Skip the addrlib definition of ADDR_FASTCALL so as not to use regparm.
+ cpp_args_addrlib = ['-DADDR_FASTCALL=']
++if host_machine.system() == 'darwin'
++  cpp_args_addrlib += '-DHAVE_TSERVER'
++endif
+ 
+ # The SIMD path in addrlib only supports x86 and Aarch64 (NEON).
+ if host_machine.cpu_family() in ['x86', 'x86_64', 'aarch64']
+diff --git a/src/amd/common/ac_debug.c b/src/amd/common/ac_debug.c
+index 722b8e2..87905dc 100644
+--- a/src/amd/common/ac_debug.c
++++ b/src/amd/common/ac_debug.c
+@@ -109,7 +109,7 @@ bool ac_register_exists(enum amd_gfx_level gfx_level, enum radeon_family family,
+ bool ac_vm_fault_occurred(enum amd_gfx_level gfx_level, uint64_t *old_dmesg_timestamp,
+                          uint64_t *out_addr)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+    return false;
+ #else
+    char line[2000];
+@@ -216,7 +216,7 @@ ac_get_umr_waves(const struct radeon_info *info, enum amd_ip_type ring)
+    if (ring != AMD_IP_GFX)
+       return NULL;
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    char *data;
+    size_t size;
+    FILE *f = open_memstream(&data, &size);
+@@ -304,7 +304,7 @@ unsigned ac_get_wave_info(enum amd_gfx_level gfx_level, const struct radeon_info
+                           const char *wave_dump,
+                           struct ac_wave_info waves[AC_MAX_WAVES_PER_CHIP])
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+    return 0;
+ #else
+    char *dump = NULL;
+diff --git a/src/amd/common/ac_drm_fourcc.h b/src/amd/common/ac_drm_fourcc.h
+index 9478f48..ddd505e 100644
+--- a/src/amd/common/ac_drm_fourcc.h
++++ b/src/amd/common/ac_drm_fourcc.h
+@@ -7,7 +7,7 @@
+ #ifndef AC_DRM_FOURCC_H
+ #define AC_DRM_FOURCC_H
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+ #include <stdint.h>
+ typedef uint64_t __u64;
+ #define DRM_FORMAT_MOD_VENDOR_NONE    0
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index d10712c..8759e4a 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -31,7 +31,11 @@
+ #define ASICREV_IS_MI200(r)      ASICREV_IS(r, MI200)
+ #define ASICREV_IS_GFX940(r)     ASICREV_IS(r, GFX940)
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
++#ifdef __APPLE__
++#include <errno.h>
++#include <unistd.h>
++#endif
+ static int drmGetCap(int fd, uint64_t capability, uint64_t *value)
+ {
+    return -EINVAL;
+@@ -43,10 +47,12 @@ static int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+ {
+    return -ENODEV;
+ }
++#ifdef _WIN32
+ static intptr_t readlink(const char *path, char *buf, size_t bufsiz)
+ {
+    return -1;
+ }
++#endif
+ static char *
+ drmGetFormatModifierName(uint64_t modifier)
+ {
+diff --git a/src/amd/common/ac_linux_drm.h b/src/amd/common/ac_linux_drm.h
+index 80f0d42..008980e 100644
+--- a/src/amd/common/ac_linux_drm.h
++++ b/src/amd/common/ac_linux_drm.h
+@@ -9,7 +9,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(__APPLE__)
+ #include "drm-uapi/amdgpu_drm.h"
+ #include "amdgpu.h"
+ #else
+@@ -319,14 +319,14 @@ struct drm_amdgpu_userq_wait;
+ struct amdgpu_va;
+ typedef struct amdgpu_va *amdgpu_va_handle;
+ 
+-#endif /* !defined(_WIN32) */
++#endif /* !defined(_WIN32) && !defined(__APPLE__) */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+-/* All functions are static inline stubs on Windows. */
+-#ifdef _WIN32
++/* All functions are static inline stubs on Windows and macOS. */
++#if defined(_WIN32) || defined(__APPLE__)
+ #define __U_STUB__
+ #endif
+ #include "util/u_stub.h"
+@@ -337,7 +337,7 @@ struct util_sync_provider;
+ struct radeon_info;
+ 
+ typedef union ac_drm_bo {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+    void *abo;
+ #else
+    amdgpu_bo_handle abo;
+diff --git a/src/amd/common/ac_surface.c b/src/amd/common/ac_surface.c
+index 092b52e..69072c1 100644
+--- a/src/amd/common/ac_surface.c
++++ b/src/amd/common/ac_surface.c
+@@ -23,7 +23,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+ #define AMDGPU_TILING_ARRAY_MODE_SHIFT			0
+ #define AMDGPU_TILING_ARRAY_MODE_MASK			0xf
+ #define AMDGPU_TILING_PIPE_CONFIG_SHIFT			4
+diff --git a/src/amd/common/meson.build b/src/amd/common/meson.build
+index 07782b0..913929d 100644
+--- a/src/amd/common/meson.build
++++ b/src/amd/common/meson.build
+@@ -204,7 +204,7 @@ if with_gfx_compute
+   )
+ endif
+ 
+-if not with_platform_windows
++if not with_platform_windows and host_machine.system() != 'darwin'
+   amd_common_files += files(
+     'ac_linux_drm.c',
+   )
+@@ -212,6 +212,9 @@ endif
+ 
+ link_with = [ libamdgpu_addrlib ]
+ c_args = ['-DADDR_FASTCALL=']
++if host_machine.system() == 'darwin'
++  c_args += ['-DHAVE_TSERVER']
++endif
+ if with_amdgpu_virtio
+   c_args += ['-DHAVE_AMDGPU_VIRTIO', '-DENABLE_DRM_AMDGPU']
+   amd_common_files += files(
+diff --git a/src/amd/meson.build b/src/amd/meson.build
+index bc59e7a..53d5346 100644
+--- a/src/amd/meson.build
++++ b/src/amd/meson.build
+@@ -7,7 +7,7 @@ if with_tools.contains('drm-shim')
+   subdir('drm-shim')
+ endif
+ 
+-with_amd_rdp = with_amd_vk and amd_options.contains('rdp') and not with_platform_windows
++with_amd_rdp = with_amd_vk and amd_options.contains('rdp') and not with_platform_windows and host_machine.system() != 'darwin'
+ if with_amd_rdp
+   # DevDriver Meson subproject for RDP integration - it has to come before 'common'
+   dep_devdriver = dependency(
+diff --git a/src/amd/vulkan/tools/radv_debug_hang.c b/src/amd/vulkan/tools/radv_debug_hang.c
+index f3c3446..38d2178 100644
+--- a/src/amd/vulkan/tools/radv_debug_hang.c
++++ b/src/amd/vulkan/tools/radv_debug_hang.c
+@@ -776,7 +776,7 @@ radv_dump_device_name(const struct radv_device *device, FILE *f)
+ static void
+ radv_dump_umr_ring(const struct radv_queue *queue, FILE *f)
+ {
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    const struct radv_device *device = radv_queue_device(queue);
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    const enum amd_ip_type ring = radv_queue_ring(queue);
+diff --git a/src/amd/vulkan/tools/radv_rmv.c b/src/amd/vulkan/tools/radv_rmv.c
+index e5d5125..7c2cfc3 100644
+--- a/src/amd/vulkan/tools/radv_rmv.c
++++ b/src/amd/vulkan/tools/radv_rmv.c
+@@ -68,7 +68,7 @@ trace_event_id(const char *event_name)
+ static void
+ open_trace_pipe(uint32_t cpu_index, int *dst_fd)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+    *dst_fd = -1;
+ #else
+    char filename[2048];
+@@ -274,7 +274,7 @@ close_pipe_fds(struct radv_device *device)
+ void
+ radv_memory_trace_init(struct radv_device *device)
+ {
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+    DIR *dir = opendir(RADV_FTRACE_INSTANCE_PATH);
+    if (!dir) {
+       fprintf(stderr,
+diff --git a/src/c11/impl/threads_posix.c b/src/c11/impl/threads_posix.c
+index 6db8c42..3df3390 100644
+--- a/src/c11/impl/threads_posix.c
++++ b/src/c11/impl/threads_posix.c
+@@ -252,10 +252,26 @@ thrd_create(thrd_t *thr, thrd_start_t func, void *arg)
+     if (!pack) return thrd_nomem;
+     pack->func = func;
+     pack->arg = arg;
++#ifdef __APPLE__
++    pthread_attr_t attr;
++    int rc;
++    if (pthread_attr_init(&attr) != 0) {
++        free(pack);
++        return thrd_error;
++    }
++    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
++    rc = pthread_create(thr, &attr, impl_thrd_routine, pack);
++    pthread_attr_destroy(&attr);
++    if (rc != 0) {
++        free(pack);
++        return thrd_error;
++    }
++#else
+     if (pthread_create(thr, NULL, impl_thrd_routine, pack) != 0) {
+         free(pack);
+         return thrd_error;
+     }
++#endif
+     return thrd_success;
+ }
+ 
+diff --git a/src/util/xmlconfig.c b/src/util/xmlconfig.c
+index 81436d7..fe0ac66 100644
+--- a/src/util/xmlconfig.c
++++ b/src/util/xmlconfig.c
+@@ -43,6 +43,9 @@
+ #include <errno.h>
+ #include <dirent.h>
+ #include <sys/stat.h>
++#if defined(__APPLE__) && defined(HAVE_DLADDR)
++#include <dlfcn.h>
++#endif
+ #endif
+ #ifdef NO_REGEX
+ typedef int regex_t;
+@@ -1508,6 +1511,39 @@ driLogNonDefaultOptions(const driOptionCache *cache,
+    }
+ }
+ 
++#if WITH_XMLCONFIG && defined(__APPLE__) && defined(HAVE_DLADDR)
++static bool
++resolve_apple_drirc_dir(char *out_dir, size_t out_size)
++{
++   Dl_info dli;
++   if (!dladdr((const void *)&driParseConfigFiles, &dli) || !dli.dli_fname || !dli.dli_fname[0])
++      return false;
++
++   const char *candidates[2] = { dli.dli_fname, NULL };
++   char resolved_path[PATH_MAX];
++   if (realpath(dli.dli_fname, resolved_path) != NULL &&
++       strcmp(resolved_path, dli.dli_fname) != 0) {
++      candidates[1] = resolved_path;
++   }
++
++   for (unsigned i = 0; i < 2 && candidates[i]; i++) {
++      const char *slash = strrchr(candidates[i], '/');
++      if (!slash)
++         continue;
++      size_t dir_len = (size_t)(slash - candidates[i]);
++      if (dir_len + sizeof("/drirc.d") > out_size)
++         continue;
++      memcpy(out_dir, candidates[i], dir_len);
++      memcpy(out_dir + dir_len, "/drirc.d", sizeof("/drirc.d"));
++      struct stat st;
++      if (stat(out_dir, &st) == 0 && S_ISDIR(st.st_mode))
++         return true;
++   }
++
++   return false;
++}
++#endif
++
+ void
+ driParseConfigFiles(driOptionCache *cache, const driOptionCache *info,
+                     const driConfigFileParseParams *params)
+@@ -1549,7 +1585,18 @@ driParseConfigFiles(driOptionCache *cache, const driOptionCache *info,
+          free(dir);
+       }
+    } else {
++#if defined(__APPLE__) && defined(HAVE_DLADDR)
++      char bundle_dir[PATH_MAX];
++      if (resolve_apple_drirc_dir(bundle_dir, sizeof(bundle_dir))) {
++         if (params->logNonDefaultOptions)
++            mesa_log(MESA_LOG_INFO, params->driverName, "drirc: configdir=%s", bundle_dir);
++         parseConfigDir(&userData, bundle_dir);
++      } else {
++         parseConfigDir(&userData, DATADIR "/drirc.d");
++      }
++#else
+       parseConfigDir(&userData, DATADIR "/drirc.d");
++#endif
+       parseOneConfigFile(&userData, SYSCONFDIR "/drirc");
+    }
+ 
+diff --git a/src/vulkan/util/vk_dispatch_table_gen.py b/src/vulkan/util/vk_dispatch_table_gen.py
+index ea8ab13..879c175 100644
+--- a/src/vulkan/util/vk_dispatch_table_gen.py
++++ b/src/vulkan/util/vk_dispatch_table_gen.py
+@@ -65,7 +65,7 @@ TEMPLATE_H = Template(COPYRIGHT + """\
+ extern "C" {
+ #endif
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(__APPLE__)
+ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void);
+ #endif
+ 
+@@ -567,7 +567,7 @@ vk_device_entrypoint_is_enabled(int index, uint32_t core_version,
+    }
+ }
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(__APPLE__)
+ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
+ {
+    UNREACHABLE("Entrypoint not implemented");
+@@ -576,14 +576,14 @@ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
+ static const void *get_function_target(const void *func)
+ {
+    const uint8_t *address = func;
+-#ifdef _M_X64
+-   /* Incremental linking may indirect through relative jump */
++#if defined(_M_X64) || (defined(__APPLE__) && defined(__x86_64__))
++   /* Incremental linking or Mach-O weak stub may indirect through relative jump */
+    if (*address == 0xE9)
+    {
+       /* Compute JMP target if the first byte is opcode 0xE9 */
+-      uint32_t offset;
++      int32_t offset;
+       memcpy(&offset, address + 1, 4);
+-      address += offset + 5;
++      address += (intptr_t)offset + 5;
+    }
+ #else
+    /* Add other platforms here if necessary */
+@@ -609,7 +609,7 @@ void vk_${type}_dispatch_table_from_entrypoints(
+     if (overwrite) {
+         memset(dispatch_table, 0, sizeof(*dispatch_table));
+         for (unsigned i = 0; i < ARRAY_SIZE(${type}_compaction_table); i++) {
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(__APPLE__)
+             if (entry[i] == NULL || vk_function_is_stub(entry[i]))
+ #else
+             if (entry[i] == NULL)
+@@ -622,8 +622,8 @@ void vk_${type}_dispatch_table_from_entrypoints(
+     } else {
+         for (unsigned i = 0; i < ARRAY_SIZE(${type}_compaction_table); i++) {
+             unsigned disp_index = ${type}_compaction_table[i];
+-#ifdef _MSC_VER
+-            if (entry[i] != NULL &&
++#if defined(_MSC_VER) || defined(__APPLE__)
++            if (entry[i] != NULL && !vk_function_is_stub(entry[i]) &&
+                 (disp[disp_index] == NULL || vk_function_is_stub(disp[disp_index])))
+ #else
+             if (disp[disp_index] == NULL)
+diff --git a/src/vulkan/util/vk_entrypoints_gen.py b/src/vulkan/util/vk_entrypoints_gen.py
+index b664ce1..dfd75cc 100644
+--- a/src/vulkan/util/vk_entrypoints_gen.py
++++ b/src/vulkan/util/vk_entrypoints_gen.py
+@@ -59,7 +59,7 @@ extern "C" {
+  * On MSVC, weak symbols are not well supported, so we use the functionally
+  * equivalent /alternatename.
+  */
+-#if !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
++#if !defined(_MSC_VER) && !defined(__APPLE__) && defined(VK_ENTRY_USE_WEAK)
+ #define VK_ENTRY_WEAK __attribute__ ((weak))
+ #else
+ #define VK_ENTRY_WEAK
+@@ -185,6 +185,12 @@ TEMPLATE_C = Template(COPYRIGHT + """
+     #pragma comment(linker, "/alternatename:#${p}_${e.name}=#vk_entrypoint_stub")
+ #endif
+ #endif
++#elif defined(__APPLE__) && defined(__x86_64__)
++    __asm__(".text\\n"
++            ".private_extern _${p}_${e.name}\\n"
++            ".weak_definition _${p}_${e.name}\\n"
++            " _${p}_${e.name}:\\n"
++            "  jmp _vk_entrypoint_stub\\n");
+ #else
+     % if entrypoints == device_entrypoints:
+       % for v in tmpl_variants:
+@@ -209,7 +215,7 @@ const struct vk_${type}_entrypoint_table ${p}_${type}_entrypoints = {
+     % endif
+     .${e.name} = ${p}_${e.name},
+     % if e.guard is not None:
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) || defined(__APPLE__)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+ #endif // ${e.guard}
+     % endif
+@@ -226,7 +232,7 @@ const struct vk_${type}_entrypoint_table ${tmpl_prefix}_${type}_entrypoints_${en
+     % endif
+     .${e.name} = ${tmpl_prefix}_${e.name}${v},
+     % if e.guard is not None:
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) || defined(__APPLE__)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+ #endif // ${e.guard}
+     % endif
