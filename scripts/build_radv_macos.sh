@@ -25,7 +25,7 @@ VULKAN_LOADER_COMMIT="${ACCELVK_VK_LOADER_COMMIT:-bf0cf9b0c9e662d25f17bc4f00e2ff
 # matches Apple's x86_64h slice and every Intel Mac supported on macOS 13+.
 # Override with ACCELVK_MARCH=x86-64-v2 for pre-Haswell Macs (e.g. 2013 Mac Pro)
 # or ACCELVK_MARCH=none to keep Apple Clang's default target.
-ACCELVK_MARCH="${ACCELVK_MARCH:-x86-64-v3}"
+ACCELVK_MARCH="${ACCELVK_MARCH-x86-64-v3}"
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Library/Developer/CommandLineTools}"
 export PATH="${VENV_DIR}/bin:${GLSLANG_DIR}/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
@@ -85,7 +85,7 @@ cp -f "${ROOT_DIR}"/src/wsi_macos/*.m "${MESA_DIR}/src/amd/vulkan/wsi_macos/"
 MESON_CODEGEN_ARGS=()
 case "${ACCELVK_MARCH}" in
     none|default|"")
-        MESON_CODEGEN_ARGS+=(-Dc_args=[] -Dcpp_args=[] -Dobjc_args=[])
+        MESON_CODEGEN_ARGS+=("-Dc_args=[]" "-Dcpp_args=[]" "-Dobjc_args=[]")
         ;;
     *)
         MESON_CODEGEN_ARGS+=(

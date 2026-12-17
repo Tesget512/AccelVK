@@ -68,13 +68,18 @@ Vulkan 1.4 应用 / Windows DX12 游戏（Wine + vkd3d-proton 3.2）
 ## 从源码编译
 
 ### 环境依赖
-- macOS x86_64 与 Xcode Command Line Tools（`DEVELOPER_DIR=/Library/Developer/CommandLineTools`）
+- macOS x86_64（预编译发布包默认要求 Haswell+ / `x86-64-v3`，覆盖全部 macOS 13+ 原生支持 Intel Mac）与 Xcode Command Line Tools（`DEVELOPER_DIR=/Library/Developer/CommandLineTools`）
 - `meson`、`ninja`、`cmake`、`python3`（含 `mako`、`pyyaml`）、`glslangValidator`、`zstd`、`pkg-config`
 
 ### 一键编译与打包
 ```bash
 # 1. 拉取锁定的上游 Mesa (237a6ae) 与 Khronos Vulkan-Loader，打上 macOS 补丁并编译
+#    （默认启用 -march=x86-64-v3，适配 Haswell 及更新架构 CPU）
 ./scripts/build_radv_macos.sh --with-loader
+
+# 可选：面向通过 OCLP 运行的前 Haswell 老 Intel Mac（如 2013 Mac Pro），可覆盖目标指令集：
+# ACCELVK_MARCH=x86-64-v2 ./scripts/build_radv_macos.sh --with-loader
+# （或使用 ACCELVK_MARCH=none 保持 Apple Clang 默认目标）
 
 # 2. 打包自包含 Release 目录 dist/AccelVK-macos-x86_64/（@loader_path 重定位，零 Metal 与本机路径依赖）
 ./scripts/package_release.sh

@@ -68,13 +68,18 @@ Testbed: Intel Core i5-13490F, 16 GB RAM, AMD Radeon RX 6750 GRE 12GB (`CHIP_NAV
 ## Building from Source
 
 ### Prerequisites
-- macOS x86_64 with Xcode Command Line Tools (`DEVELOPER_DIR=/Library/Developer/CommandLineTools`)
+- macOS x86_64 (Haswell+ / `x86-64-v3` required for prebuilt release binaries, covering all Intel Macs natively supported on macOS 13+) with Xcode Command Line Tools (`DEVELOPER_DIR=/Library/Developer/CommandLineTools`)
 - `meson`, `ninja`, `cmake`, `python3` (with `mako`, `pyyaml`), `glslangValidator`, `zstd`, `pkg-config`
 
 ### Build & Package
 ```bash
 # 1. Fetch pinned upstream Mesa (237a6ae) + Khronos Vulkan-Loader, apply macOS patch, and build
+#    (Defaults to -march=x86-64-v3 for Haswell+ CPUs)
 ./scripts/build_radv_macos.sh --with-loader
+
+# Optional: for pre-Haswell Intel Macs running via OCLP (e.g. 2013 Mac Pro), override target ISA:
+# ACCELVK_MARCH=x86-64-v2 ./scripts/build_radv_macos.sh --with-loader
+# (or ACCELVK_MARCH=none to keep Apple Clang's default target)
 
 # 2. Package self-contained dist/AccelVK-macos-x86_64/ (@loader_path relocated, zero Metal/host paths)
 ./scripts/package_release.sh

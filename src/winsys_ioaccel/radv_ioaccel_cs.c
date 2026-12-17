@@ -795,10 +795,10 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
    struct radv_ioaccel_submit_scratch *scratch = &ctx->scratch[ip];
    pthread_mutex_lock(&scratch->mtx);
    /* Fast path: when bo_list_gen_atomic matches scratch->cached_bo_gen, skip ws->bo_list_mtx.
-    * Safe because active_submits++ (seq_cst) precedes this load while buffer_destroy_raw stores
-    * bo_list_gen_atomic (seq_cst) before checking active_submits and taking bo_destroy_rwlock wrlock.
+    * Safe because active_submits++ (seq_cst) precedes this seq_cst load while buffer_destroy_raw
+    * stores bo_list_gen_atomic (seq_cst) before checking active_submits and taking bo_destroy_rwlock wrlock.
     */
-   if (scratch->cached_bo_gen != atomic_load_explicit(&ws->bo_list_gen_atomic, memory_order_acquire)) {
+   if (scratch->cached_bo_gen != atomic_load_explicit(&ws->bo_list_gen_atomic, memory_order_seq_cst)) {
       pthread_mutex_lock(&ws->bo_list_mtx);
       if (scratch->cached_bo_gen != ws->bo_list_gen) {
          if (!sync_ws_bo_snapshot_locked(ws)) {
@@ -1120,7 +1120,25 @@ submit_ib_chunk(struct radv_ioaccel_ctx *ctx, enum amd_ip_type ip,
          }
       });
    }
-   radv_ioaccel_fence_block_t blk_comp = Block_copy(payload->comp_block);
+   radv_ioaccel_fence_block_t blk_comp = payload->comp_block ? Block_copy(payload->comp_block) : NULL;
+   if (!blk_comp) {
+      /* Guard against OOM in Block_copy so we never submit notify_2 == 0 and stall inflight tracking */
+      for (uint32_t i = 0; i < payload->signal_count; i++)
+         radv_ioaccel_sync_state_unref(payload->signal_states[i]);
+      if (payload->signal_states != payload->inline_states)
+         free(payload->signal_states);
+      if (payload->signal_gens != payload->inline_gens)
+         free(payload->signal_gens);
+      payload->signal_count = 0;
+      payload->signal_states = NULL;
+      payload->signal_gens = NULL;
+      radv_ioaccel_payload_release(ws, payload);
+      radv_ioaccel_shmem_release(ws, kcmd_id, kcmd_va, kcmd_sz);
+      radv_ioaccel_shmem_release(ws, seg_id, seg_va, seg_sz);
+      atomic_fetch_sub_explicit(&ws->active_submits, 1, memory_order_seq_cst);
+      pthread_rwlock_unlock(&ws->bo_destroy_rwlock);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
 
    atomic_fetch_add_explicit(&ws->global_inflight_count, 1, memory_order_seq_cst);
    atomic_fetch_add_explicit(&ctx->inflight_count[ip], 1, memory_order_seq_cst);

@@ -174,6 +174,10 @@ export WINEDLLOVERRIDES="d3d12,d3d12core=n;dxgi,d3d11=n"
 *(Native out-of-the-box integration with the **Port86** launcher is planned for a future release.)*
 
 ## Hardware Verification Scope
+- **CPU Baseline**: Prebuilt release binaries target **`x86-64-v3`** (Intel Haswell+, AVX2/FMA/BMI1/BMI2/LZCNT), which matches Apple's `x86_64h` slice and covers all Intel Macs natively supported on macOS 13+. For pre-Haswell Intel Macs running via OCLP (e.g. 2013 Mac Pro `MacPro6,1`, `MacPro5,1`), build from source with:
+  ```bash
+  ACCELVK_MARCH=x86-64-v2 ./scripts/build_radv_macos.sh --with-loader
+  ```
 Currently verified on real hardware with **AMD Radeon RX 6750 GRE 12GB (Navi 22)** only; other RDNA2 (Navi 21/23/24) and RDNA1 (Navi 10/12/14) models use auto-topology / generation-aware paths and await community hardware reports (`ACCELVK_INFO_LOG=1`).
 
 ## Optional Runtime Environment Variables
