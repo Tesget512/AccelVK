@@ -20,6 +20,13 @@ MESA_COMMIT="${ACCELVK_MESA_COMMIT:-237a6ae3ac5b6217c9011d62b8f04e042ec51674}"
 VULKAN_HEADERS_TAG="${ACCELVK_VK_HEADERS_TAG:-v1.4.370}"
 VULKAN_LOADER_COMMIT="${ACCELVK_VK_LOADER_COMMIT:-bf0cf9b0c9e662d25f17bc4f00e2ffeef2944d07}"
 
+# Target x86-64 microarchitecture baseline for macOS x86_64:
+# x86-64-v3 (SSE4.2, POPCNT, AVX/AVX2, FMA, F16C, BMI1/BMI2, LZCNT, MOVBE)
+# matches Apple's x86_64h slice and every Intel Mac supported on macOS 13+.
+# Override with ACCELVK_MARCH=x86-64-v2 for pre-Haswell Macs (e.g. 2013 Mac Pro)
+# or ACCELVK_MARCH=none to keep Apple Clang's default target.
+ACCELVK_MARCH="${ACCELVK_MARCH:-x86-64-v3}"
+
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Library/Developer/CommandLineTools}"
 export PATH="${VENV_DIR}/bin:${GLSLANG_DIR}/bin:/usr/local/bin:/usr/bin:/bin:${PATH}"
 
@@ -75,8 +82,25 @@ cp -f "${ROOT_DIR}"/src/winsys_ioaccel/*.h "${ROOT_DIR}"/src/winsys_ioaccel/*.c 
       "${MESA_DIR}/src/amd/vulkan/winsys/ioaccel/"
 cp -f "${ROOT_DIR}"/src/wsi_macos/*.m "${MESA_DIR}/src/amd/vulkan/wsi_macos/"
 
+MESON_CODEGEN_ARGS=()
+case "${ACCELVK_MARCH}" in
+    none|default|"")
+        MESON_CODEGEN_ARGS+=(-Dc_args=[] -Dcpp_args=[] -Dobjc_args=[])
+        ;;
+    *)
+        MESON_CODEGEN_ARGS+=(
+            "-Dc_args=-march=${ACCELVK_MARCH}"
+            "-Dcpp_args=-march=${ACCELVK_MARCH}"
+            "-Dobjc_args=-march=${ACCELVK_MARCH}"
+        )
+        ;;
+esac
+
+CODEGEN_STAMP="${BUILD_DIR}/.accelvk_codegen_opts"
+CODEGEN_SIG="march=${ACCELVK_MARCH}"
+
 if [ ! -f "${BUILD_DIR}/build.ninja" ]; then
-    echo "[AccelVK] Configuring headless Mesa RADV + ACO + Vulkan Overlay via Meson..."
+    echo "[AccelVK] Configuring headless Mesa RADV + ACO + Vulkan Overlay via Meson (${CODEGEN_SIG})..."
     meson setup "${BUILD_DIR}" "${MESA_DIR}" \
         -Dllvm=disabled \
         -Dvulkan-drivers=amd \
@@ -87,10 +111,14 @@ if [ ! -f "${BUILD_DIR}/build.ninja" ]; then
         -Degl=disabled \
         -Dshared-glapi=disabled \
         -Dbuildtype=release \
-        -Dwerror=false
-elif ! grep -q "libVkLayer_MESA_overlay.dylib" "${BUILD_DIR}/build.ninja"; then
-    echo "[AccelVK] Enabling Mesa Vulkan overlay layer in existing Meson build..."
-    meson configure "${BUILD_DIR}" -Dvulkan-layers=overlay
+        -Dwerror=false \
+        "${MESON_CODEGEN_ARGS[@]}"
+    printf '%s\n' "${CODEGEN_SIG}" > "${CODEGEN_STAMP}"
+elif ! grep -q "libVkLayer_MESA_overlay.dylib" "${BUILD_DIR}/build.ninja" || \
+     [ ! -f "${CODEGEN_STAMP}" ] || [ "$(cat "${CODEGEN_STAMP}")" != "${CODEGEN_SIG}" ]; then
+    echo "[AccelVK] Updating Meson build configuration (${CODEGEN_SIG})..."
+    meson configure "${BUILD_DIR}" -Dvulkan-layers=overlay "${MESON_CODEGEN_ARGS[@]}"
+    printf '%s\n' "${CODEGEN_SIG}" > "${CODEGEN_STAMP}"
 fi
 
 echo "[AccelVK] Building libvulkan_radeon.dylib & libVkLayer_MESA_overlay.dylib..."
