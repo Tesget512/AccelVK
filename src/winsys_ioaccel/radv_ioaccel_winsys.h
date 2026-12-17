@@ -267,6 +267,8 @@ struct radv_ioaccel_bo {
    bool in_slab_cache;
    bool kernel_resident; /* true once included in a succeeded cq_submit ResourceGroup */
    uint64_t bo_gen;
+   /* Last index in ws->bo_snap_ids/groups for O(1) IB flags=0x0 patching (verified before use). */
+   atomic_uint_fast32_t snap_idx;
    uint8_t vma_heap_id;
    uint64_t vma_addr;
    uint64_t vma_size;
@@ -323,7 +325,10 @@ struct radv_ioaccel_submit_payload {
    struct radv_ioaccel_sync_state *inline_states[RADV_IOACCEL_PAYLOAD_INLINE_SIGS];
    uint64_t inline_gens[RADV_IOACCEL_PAYLOAD_INLINE_SIGS];
    struct list_head inflight_link;
+   struct list_head inflight_ip_link;
    uint64_t submit_seq;
+   /* Pre-allocated heap completion block capturing this payload pointer (reused via Block_copy). */
+   radv_ioaccel_fence_block_t comp_block;
 };
 
 struct radv_ioaccel_backend_ops {
@@ -351,6 +356,7 @@ struct radv_ioaccel_winsys {
    atomic_uint_fast32_t bo_count_atomic;
    atomic_uint_fast32_t unsubmitted_bo_count;
    uint64_t bo_list_gen;
+   atomic_uint_fast64_t bo_list_gen_atomic;
 
    /* Cached flat snapshot of all live parent BOs (rebuilt under bo_list_mtx only when bo_list_gen changes) */
    uint64_t bo_snap_gen;
@@ -423,8 +429,11 @@ struct radv_ioaccel_winsys {
    /* Monotonic GPU submission retirement tracking for safe deferred BO reuse/free */
    pthread_mutex_t retire_mtx;
    struct list_head inflight_payloads; /* strictly ascending by payload->submit_seq */
+   struct list_head inflight_payloads_ip[AMD_NUM_IP_TYPES]; /* per-IP retirement tracking for cs_reset */
    atomic_uint_fast64_t submit_seq;
    atomic_uint_fast64_t completed_seq;
+   /* Per-IP retired watermark so one slow IP never blocks IB reuse on another IP. */
+   atomic_uint_fast64_t completed_seq_ip[AMD_NUM_IP_TYPES];
 
    /* Deferred-free BO queue: BOs destroyed while GPU submissions are in-flight wait until
     * retire_seq <= completed_seq before returning to slab / bo_cache / raw destruction.
@@ -473,6 +482,13 @@ struct radv_ioaccel_ctx {
 
 #define RADV_IOACCEL_TIMELINE_HIST 256u
 
+/* Stack-allocated waiter node linked onto radv_ioaccel_sync_state::waiter_list under st->mtx. */
+struct radv_ioaccel_sync_waiter {
+   struct list_head link;
+   uint64_t wait_value;
+   bool pending_ok;
+};
+
 struct radv_ioaccel_sync_state {
    atomic_int refcount;
    pthread_mutex_t mtx;
@@ -488,7 +504,9 @@ struct radv_ioaccel_sync_state {
    atomic_bool fast_pending;
    atomic_uint_fast64_t fast_value;
    atomic_uint_fast64_t fast_pending_value;
-   atomic_uint_fast32_t waiters;
+   struct list_head waiter_list;  /* guarded by mtx */
+   uint32_t waiter_count;         /* guarded by mtx */
+   uint32_t pending_waiter_count; /* guarded by mtx: count of waiters with VK_SYNC_WAIT_PENDING */
 
    struct radv_ioaccel_winsys *ws;
    radv_ioaccel_mtlevent_t ev;

@@ -27,7 +27,9 @@ sync_state_alloc(bool is_timeline, uint64_t initial_value)
    atomic_init(&st->refcount, 1);
    pthread_mutex_init(&st->mtx, NULL);
    pthread_cond_init(&st->cond, NULL);
-   atomic_init(&st->waiters, 0);
+   list_inithead(&st->waiter_list);
+   st->waiter_count = 0;
+   st->pending_waiter_count = 0;
    atomic_init(&st->has_ev_ready, false);
    st->is_timeline = is_timeline;
    if (is_timeline) {
@@ -75,6 +77,49 @@ radv_ioaccel_sync_state_unref(struct radv_ioaccel_sync_state *st)
    }
 }
 
+static inline bool
+sync_is_ready_locked(const struct radv_ioaccel_sync_state *st, uint64_t wait_value,
+                     enum vk_sync_wait_flags wait_flags)
+{
+   bool pending_ok = (wait_flags & VK_SYNC_WAIT_PENDING) != 0;
+   if (st->is_timeline) {
+      if (wait_value == 0)
+         return true;
+      return pending_ok ? (st->pending_value >= wait_value) : (st->value >= wait_value);
+   }
+   return pending_ok ? (st->signaled || st->ev_pending) : st->signaled;
+}
+
+/* Wake waiters only when at least one waiter's target condition is now satisfied.
+ * Eliminates spurious __psynch_cvbroad syscalls from mark_pending (when no waiter uses
+ * VK_SYNC_WAIT_PENDING) and from intermediate timeline increments below every waiter target.
+ */
+static inline void
+sync_wake_locked(struct radv_ioaccel_sync_state *st, bool only_pending_changed)
+{
+   if (st->waiter_count == 0)
+      return;
+   if (only_pending_changed && st->pending_waiter_count == 0)
+      return;
+
+   bool any_ready = false;
+   list_for_each_entry(struct radv_ioaccel_sync_waiter, w, &st->waiter_list, link) {
+      if (only_pending_changed && !w->pending_ok)
+         continue;
+      if (sync_is_ready_locked(st, w->wait_value, w->pending_ok ? VK_SYNC_WAIT_PENDING : 0)) {
+         any_ready = true;
+         break;
+      }
+   }
+   if (!any_ready)
+      return;
+
+   if (st->waiter_count == 1)
+      pthread_cond_signal(&st->cond);
+   else
+      pthread_cond_broadcast(&st->cond);
+}
+
 void
 radv_ioaccel_sync_state_signal_cpu(struct radv_ioaccel_sync_state *st, uint64_t value)
 {
@@ -95,8 +140,7 @@ radv_ioaccel_sync_state_signal_cpu(struct radv_ioaccel_sync_state *st, uint64_t 
       atomic_store_explicit(&st->fast_signaled, true, memory_order_release);
       atomic_store_explicit(&st->fast_pending, false, memory_order_release);
    }
-   if (atomic_load_explicit(&st->waiters, memory_order_relaxed) > 0)
-      pthread_cond_broadcast(&st->cond);
+   sync_wake_locked(st, false);
    pthread_mutex_unlock(&st->mtx);
 }
 
@@ -108,15 +152,13 @@ radv_ioaccel_sync_state_mark_pending(struct radv_ioaccel_sync_state *st, uint64_
       if (target_gen_or_val > st->pending_value) {
          st->pending_value = target_gen_or_val;
          atomic_store_explicit(&st->fast_pending_value, st->pending_value, memory_order_release);
-         if (atomic_load_explicit(&st->waiters, memory_order_relaxed) > 0)
-            pthread_cond_broadcast(&st->cond);
+         sync_wake_locked(st, true);
       }
    } else {
       if (st->gen == target_gen_or_val && !st->signaled) {
          st->ev_pending = true;
          atomic_store_explicit(&st->fast_pending, true, memory_order_release);
-         if (atomic_load_explicit(&st->waiters, memory_order_relaxed) > 0)
-            pthread_cond_broadcast(&st->cond);
+         sync_wake_locked(st, true);
       }
    }
    pthread_mutex_unlock(&st->mtx);
@@ -134,8 +176,7 @@ radv_ioaccel_sync_state_signal_gpu_complete(struct radv_ioaccel_sync_state *st, 
             st->pending_value = st->value;
             atomic_store_explicit(&st->fast_pending_value, st->pending_value, memory_order_release);
          }
-         if (atomic_load_explicit(&st->waiters, memory_order_relaxed) > 0)
-            pthread_cond_broadcast(&st->cond);
+         sync_wake_locked(st, false);
       }
    } else {
       if (st->gen == target_gen_or_val) {
@@ -143,8 +184,7 @@ radv_ioaccel_sync_state_signal_gpu_complete(struct radv_ioaccel_sync_state *st, 
          st->ev_pending = false;
          atomic_store_explicit(&st->fast_signaled, true, memory_order_release);
          atomic_store_explicit(&st->fast_pending, false, memory_order_release);
-         if (atomic_load_explicit(&st->waiters, memory_order_relaxed) > 0)
-            pthread_cond_broadcast(&st->cond);
+         sync_wake_locked(st, false);
       }
    }
    pthread_mutex_unlock(&st->mtx);
@@ -256,19 +296,6 @@ radv_ioaccel_sync_move(struct vk_device *device, struct vk_sync *dst_base, struc
 }
 
 static inline bool
-sync_is_ready_locked(const struct radv_ioaccel_sync_state *st, uint64_t wait_value,
-                     enum vk_sync_wait_flags wait_flags)
-{
-   bool pending_ok = (wait_flags & VK_SYNC_WAIT_PENDING) != 0;
-   if (st->is_timeline) {
-      if (wait_value == 0)
-         return true;
-      return pending_ok ? (st->pending_value >= wait_value) : (st->value >= wait_value);
-   }
-   return pending_ok ? (st->signaled || st->ev_pending) : st->signaled;
-}
-
-static inline bool
 sync_is_ready_atomic(const struct radv_ioaccel_sync_state *st, uint64_t wait_value,
                      enum vk_sync_wait_flags wait_flags)
 {
@@ -313,7 +340,15 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
       return VK_ERROR_DEVICE_LOST;
    }
 
-   atomic_fetch_add_explicit(&st->waiters, 1, memory_order_relaxed);
+   bool pending_ok = (wait_flags & VK_SYNC_WAIT_PENDING) != 0;
+   struct radv_ioaccel_sync_waiter waiter = {
+      .wait_value = wait_value,
+      .pending_ok = pending_ok,
+   };
+   list_addtail(&waiter.link, &st->waiter_list);
+   st->waiter_count++;
+   if (pending_ok)
+      st->pending_waiter_count++;
    bool fprof = radv_ioaccel_frame_prof_enabled() && !radv_ioaccel_prof_in_wsi_blit_wait();
    uint64_t fprof_t0 = fprof ? radv_ioaccel_prof_now_ns() : 0;
    VkResult res = VK_SUCCESS;
@@ -326,14 +361,15 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
          res = VK_ERROR_DEVICE_LOST;
          break;
       }
-      int64_t now_ns = os_time_get_nano();
       uint64_t rel_ns;
       if (abs_timeout_ns == UINT64_MAX) {
          rel_ns = RADV_IOACCEL_WAIT_TIMEOUT_NS;
-      } else if ((uint64_t)now_ns >= abs_timeout_ns) {
-         res = VK_TIMEOUT;
-         break;
       } else {
+         int64_t now_ns = os_time_get_nano();
+         if ((uint64_t)now_ns >= abs_timeout_ns) {
+            res = VK_TIMEOUT;
+            break;
+         }
          rel_ns = abs_timeout_ns - (uint64_t)now_ns;
          if (rel_ns > RADV_IOACCEL_WAIT_TIMEOUT_NS)
             rel_ns = RADV_IOACCEL_WAIT_TIMEOUT_NS;
@@ -354,7 +390,10 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
       }
    }
 
-   atomic_fetch_sub_explicit(&st->waiters, 1, memory_order_relaxed);
+   list_del(&waiter.link);
+   st->waiter_count--;
+   if (pending_ok)
+      st->pending_waiter_count--;
    pthread_mutex_unlock(&st->mtx);
    if (fprof)
       radv_ioaccel_prof_record_sync_wait(radv_ioaccel_prof_now_ns() - fprof_t0);

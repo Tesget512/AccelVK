@@ -1231,6 +1231,7 @@ struct radv_ioaccel_gpu_budget_cache {
    atomic_uint_fast64_t cached_ns;
    atomic_uint_fast64_t other_vram_used;
    atomic_uint_fast64_t other_gart_used;
+   atomic_bool refresh_in_flight;
 };
 
 static struct radv_ioaccel_gpu_budget_cache g_budget_cache[RADV_IOACCEL_MAX_GPUS] = {
@@ -1250,21 +1251,84 @@ budget_cache_for_gpu(uint32_t gpu_index)
    return &g_budget_cache[gpu_index < RADV_IOACCEL_MAX_GPUS ? gpu_index : 0u];
 }
 
-static inline uint64_t
-winsys_mono_ns(void)
+static mach_timebase_info_data_t g_winsys_tb = {0, 0};
+
+static void
+winsys_init_timebase_once(void)
 {
-   return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+   mach_timebase_info(&g_winsys_tb);
+   if (g_winsys_tb.denom == 0) {
+      g_winsys_tb.numer = 1;
+      g_winsys_tb.denom = 1;
+   }
 }
 
 static inline uint64_t
 winsys_mach_ticks_to_ns(uint64_t ticks)
 {
-   static mach_timebase_info_data_t tb = {0, 0};
-   if (tb.denom == 0)
-      mach_timebase_info(&tb);
-   if (tb.numer == tb.denom)
+   static pthread_once_t once = PTHREAD_ONCE_INIT;
+   pthread_once(&once, winsys_init_timebase_once);
+   if (g_winsys_tb.numer == g_winsys_tb.denom)
       return ticks;
-   return (uint64_t)(((__uint128_t)ticks * tb.numer) / tb.denom);
+   return (uint64_t)(((__uint128_t)ticks * g_winsys_tb.numer) / g_winsys_tb.denom);
+}
+
+static inline uint64_t
+winsys_mono_ns(void)
+{
+   return winsys_mach_ticks_to_ns(mach_continuous_time());
+}
+
+static void
+budget_cache_refresh(struct radv_ioaccel_gpu_budget_cache *c, uint32_t gpu_index)
+{
+   pthread_mutex_lock(&c->mtx);
+   uint64_t now_ns = winsys_mono_ns();
+   uint64_t last_ns = atomic_load_explicit(&c->cached_ns, memory_order_relaxed);
+   if (last_ns == 0 || now_ns < last_ns || (now_ns - last_ns) >= RADV_IOACCEL_BUDGET_TTL_NS) {
+      if (!c->svc)
+         c->svc = open_amd_ioaccelerator_service(gpu_index, NULL);
+      uint64_t sys_vram = 0;
+      uint64_t sys_gart = 0;
+      bool got_vram = false;
+      bool got_gart = false;
+      if (c->svc) {
+         CFTypeRef prop = IORegistryEntryCreateCFProperty(c->svc, CFSTR("PerformanceStatistics"),
+                                                          kCFAllocatorDefault, 0);
+         if (prop) {
+            if (CFGetTypeID(prop) == CFDictionaryGetTypeID()) {
+               CFDictionaryRef dict = (CFDictionaryRef)prop;
+               uint64_t v = 0;
+               if (cfdict_get_u64(dict, CFSTR("inUseVidMemoryBytes"), &v)) {
+                  sys_vram = v;
+                  got_vram = true;
+               }
+               if (cfdict_get_u64(dict, CFSTR("gartUsedBytes"), &v) ||
+                   cfdict_get_u64(dict, CFSTR("inUseSysMemoryBytes"), &v)) {
+                  sys_gart = v;
+                  got_gart = true;
+               }
+            }
+            CFRelease(prop);
+         }
+      }
+      /* IOAccelerator resources are demand-paged into PerformanceStatistics on first
+       * cq_submit ResourceGroup inclusion, so subtract only this process's kernel-resident
+       * live BOs (active + cached) to isolate external (WindowServer/other apps) usage.
+       */
+      uint64_t spv_res = atomic_load_explicit(&c->proc_res_vram, memory_order_acquire);
+      uint64_t spg_res = atomic_load_explicit(&c->proc_res_gart, memory_order_acquire);
+      if (got_vram) {
+         uint64_t other_vram = (sys_vram > spv_res) ? (sys_vram - spv_res) : 0;
+         atomic_store_explicit(&c->other_vram_used, other_vram, memory_order_relaxed);
+      }
+      if (got_gart) {
+         uint64_t other_gart = (sys_gart > spg_res) ? (sys_gart - spg_res) : 0;
+         atomic_store_explicit(&c->other_gart_used, other_gart, memory_order_relaxed);
+      }
+      atomic_store_explicit(&c->cached_ns, now_ns ? now_ns : 1ULL, memory_order_release);
+   }
+   pthread_mutex_unlock(&c->mtx);
 }
 
 void
@@ -1275,54 +1339,19 @@ radv_ioaccel_winsys_query_heap_info(uint32_t gpu_index, struct radeon_winsys_hea
 
    uint64_t now_ns = winsys_mono_ns();
    uint64_t last_ns = atomic_load_explicit(&c->cached_ns, memory_order_acquire);
-   if (last_ns == 0 || now_ns < last_ns || (now_ns - last_ns) >= RADV_IOACCEL_BUDGET_TTL_NS) {
-      pthread_mutex_lock(&c->mtx);
-      now_ns = winsys_mono_ns();
-      last_ns = atomic_load_explicit(&c->cached_ns, memory_order_relaxed);
-      if (last_ns == 0 || now_ns < last_ns || (now_ns - last_ns) >= RADV_IOACCEL_BUDGET_TTL_NS) {
-         if (!c->svc)
-            c->svc = open_amd_ioaccelerator_service(gpu_index, NULL);
-         uint64_t sys_vram = 0;
-         uint64_t sys_gart = 0;
-         bool got_vram = false;
-         bool got_gart = false;
-         if (c->svc) {
-            CFTypeRef prop = IORegistryEntryCreateCFProperty(c->svc, CFSTR("PerformanceStatistics"),
-                                                             kCFAllocatorDefault, 0);
-            if (prop) {
-               if (CFGetTypeID(prop) == CFDictionaryGetTypeID()) {
-                  CFDictionaryRef dict = (CFDictionaryRef)prop;
-                  uint64_t v = 0;
-                  if (cfdict_get_u64(dict, CFSTR("inUseVidMemoryBytes"), &v)) {
-                     sys_vram = v;
-                     got_vram = true;
-                  }
-                  if (cfdict_get_u64(dict, CFSTR("gartUsedBytes"), &v) ||
-                      cfdict_get_u64(dict, CFSTR("inUseSysMemoryBytes"), &v)) {
-                     sys_gart = v;
-                     got_gart = true;
-                  }
-               }
-               CFRelease(prop);
-            }
-         }
-         /* IOAccelerator resources are demand-paged into PerformanceStatistics on first
-          * cq_submit ResourceGroup inclusion, so subtract only this process's kernel-resident
-          * live BOs (active + cached) to isolate external (WindowServer/other apps) usage.
-          */
-         uint64_t spv_res = atomic_load_explicit(&c->proc_res_vram, memory_order_acquire);
-         uint64_t spg_res = atomic_load_explicit(&c->proc_res_gart, memory_order_acquire);
-         if (got_vram) {
-            uint64_t other_vram = (sys_vram > spv_res) ? (sys_vram - spv_res) : 0;
-            atomic_store_explicit(&c->other_vram_used, other_vram, memory_order_relaxed);
-         }
-         if (got_gart) {
-            uint64_t other_gart = (sys_gart > spg_res) ? (sys_gart - spg_res) : 0;
-            atomic_store_explicit(&c->other_gart_used, other_gart, memory_order_relaxed);
-         }
-         atomic_store_explicit(&c->cached_ns, now_ns ? now_ns : 1ULL, memory_order_release);
+   if (last_ns == 0) {
+      /* Initial synchronous read populates external usage before first memory budget query. */
+      budget_cache_refresh(c, gpu_index);
+   } else if (now_ns < last_ns || (now_ns - last_ns) >= RADV_IOACCEL_BUDGET_TTL_NS) {
+      /* Refresh external IORegistry usage asynchronously off render threads; process-local
+       * proc_vram / proc_vram_vis / proc_gtt below are always real-time atomics.
+       */
+      if (!atomic_exchange_explicit(&c->refresh_in_flight, true, memory_order_acq_rel)) {
+         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            budget_cache_refresh(c, gpu_index);
+            atomic_store_explicit(&c->refresh_in_flight, false, memory_order_release);
+         });
       }
-      pthread_mutex_unlock(&c->mtx);
    }
 
    uint64_t pv = atomic_load_explicit(&c->proc_vram, memory_order_relaxed);
@@ -1840,6 +1869,7 @@ radv_ioaccel_submit_seq_begin(struct radv_ioaccel_winsys *ws,
    uint64_t seq = atomic_load_explicit(&ws->submit_seq, memory_order_relaxed) + 1u;
    payload->submit_seq = seq;
    list_addtail(&payload->inflight_link, &ws->inflight_payloads);
+   list_addtail(&payload->inflight_ip_link, &ws->inflight_payloads_ip[payload->ip]);
    atomic_store_explicit(&ws->submit_seq, seq, memory_order_release);
    pthread_mutex_unlock(&ws->retire_mtx);
    return seq;
@@ -1850,13 +1880,22 @@ radv_ioaccel_submit_seq_complete(struct radv_ioaccel_winsys *ws,
                                  struct radv_ioaccel_submit_payload *payload)
 {
    pthread_mutex_lock(&ws->retire_mtx);
+   enum amd_ip_type ip = payload->ip;
+   uint64_t cur_submit_seq = atomic_load_explicit(&ws->submit_seq, memory_order_relaxed);
    list_del(&payload->inflight_link);
+   list_del(&payload->inflight_ip_link);
    uint64_t safe_seq = list_is_empty(&ws->inflight_payloads)
-                          ? atomic_load_explicit(&ws->submit_seq, memory_order_relaxed)
+                          ? cur_submit_seq
                           : (list_first_entry(&ws->inflight_payloads,
                                               struct radv_ioaccel_submit_payload,
                                               inflight_link)->submit_seq - 1u);
    atomic_store_explicit(&ws->completed_seq, safe_seq, memory_order_release);
+   uint64_t safe_ip_seq = list_is_empty(&ws->inflight_payloads_ip[ip])
+                             ? cur_submit_seq
+                             : (list_first_entry(&ws->inflight_payloads_ip[ip],
+                                                 struct radv_ioaccel_submit_payload,
+                                                 inflight_ip_link)->submit_seq - 1u);
+   atomic_store_explicit(&ws->completed_seq_ip[ip], safe_ip_seq, memory_order_release);
    pthread_mutex_unlock(&ws->retire_mtx);
 }
 
@@ -2331,10 +2370,12 @@ radv_ioaccel_buffer_create_raw(struct radv_ioaccel_winsys *ws, uint64_t size, un
    pthread_mutex_lock(&ws->bo_list_mtx);
    ws->bo_list_gen++;
    bo->bo_gen = ws->bo_list_gen;
+   atomic_init(&bo->snap_idx, UINT32_MAX);
    bo->kernel_resident = false;
    list_addtail(&bo->global_link, &ws->bo_list);
    ws->bo_count++;
    atomic_store_explicit(&ws->bo_count_atomic, ws->bo_count, memory_order_relaxed);
+   atomic_store_explicit(&ws->bo_list_gen_atomic, ws->bo_list_gen, memory_order_seq_cst);
    atomic_fetch_add_explicit(&ws->unsubmitted_bo_count, 1, memory_order_release);
    pthread_mutex_unlock(&ws->bo_list_mtx);
 
@@ -2353,6 +2394,7 @@ radv_ioaccel_buffer_destroy_raw(struct radv_ioaccel_winsys *ws, struct radv_ioac
    ws->bo_count--;
    atomic_store_explicit(&ws->bo_count_atomic, ws->bo_count, memory_order_relaxed);
    ws->bo_list_gen++;
+   atomic_store_explicit(&ws->bo_list_gen_atomic, ws->bo_list_gen, memory_order_seq_cst);
    bool was_resident = bo->kernel_resident;
    if (!was_resident)
       atomic_fetch_sub_explicit(&ws->unsubmitted_bo_count, 1, memory_order_relaxed);
@@ -2730,10 +2772,12 @@ radv_ioaccel_winsys_import_iosurface(struct radeon_winsys *_ws,
    pthread_mutex_lock(&ws->bo_list_mtx);
    ws->bo_list_gen++;
    bo->bo_gen = ws->bo_list_gen;
+   atomic_init(&bo->snap_idx, UINT32_MAX);
    bo->kernel_resident = false;
    list_addtail(&bo->global_link, &ws->bo_list);
    ws->bo_count++;
    atomic_store_explicit(&ws->bo_count_atomic, ws->bo_count, memory_order_relaxed);
+   atomic_store_explicit(&ws->bo_list_gen_atomic, ws->bo_list_gen, memory_order_seq_cst);
    atomic_fetch_add_explicit(&ws->unsubmitted_bo_count, 1, memory_order_release);
    pthread_mutex_unlock(&ws->bo_list_mtx);
 
@@ -2812,7 +2856,7 @@ radv_ioaccel_payload_acquire(struct radv_ioaccel_winsys *ws)
       return p;
    }
    pthread_mutex_unlock(&ws->payload_pool_mtx);
-   return malloc(sizeof(struct radv_ioaccel_submit_payload));
+   return calloc(1, sizeof(struct radv_ioaccel_submit_payload));
 }
 
 void
@@ -2827,6 +2871,8 @@ radv_ioaccel_payload_release(struct radv_ioaccel_winsys *ws, struct radv_ioaccel
       return;
    }
    pthread_mutex_unlock(&ws->payload_pool_mtx);
+   if (p->comp_block)
+      Block_release(p->comp_block);
    free(p);
 }
 
@@ -3422,8 +3468,11 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
    pthread_mutex_unlock(&ws->shmem_pool_mtx);
 
    pthread_mutex_lock(&ws->payload_pool_mtx);
-   for (uint32_t i = 0; i < ws->payload_pool_count; i++)
+   for (uint32_t i = 0; i < ws->payload_pool_count; i++) {
+      if (ws->payload_pool[i]->comp_block)
+         Block_release(ws->payload_pool[i]->comp_block);
       free(ws->payload_pool[i]);
+   }
    ws->payload_pool_count = 0;
    pthread_mutex_unlock(&ws->payload_pool_mtx);
 
@@ -3486,6 +3535,7 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    atomic_init(&ws->bo_count_atomic, 0);
    atomic_init(&ws->unsubmitted_bo_count, 0);
    ws->bo_list_gen = 1;
+   atomic_init(&ws->bo_list_gen_atomic, 1);
    ws->bo_snap_gen = 0;
    pthread_rwlock_init(&ws->bo_destroy_rwlock, NULL);
    atomic_init(&ws->active_submits, 0);
@@ -3520,6 +3570,10 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    pthread_mutex_init(&ws->mtlevent_pool_mtx, NULL);
    pthread_mutex_init(&ws->retire_mtx, NULL);
    list_inithead(&ws->inflight_payloads);
+   for (unsigned ip = 0; ip < AMD_NUM_IP_TYPES; ip++) {
+      list_inithead(&ws->inflight_payloads_ip[ip]);
+      atomic_init(&ws->completed_seq_ip[ip], 0);
+   }
    atomic_init(&ws->submit_seq, 0);
    atomic_init(&ws->completed_seq, 0);
    pthread_mutex_init(&ws->deferred_free_mtx, NULL);

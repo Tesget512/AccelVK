@@ -104,6 +104,8 @@ struct radv_macos_present_box {
    uint64_t sc_gen;
    bool opaque;
    bool wants_edr;
+   bool edr_applied;
+   bool applied_edr;
    bool scheduled;
    bool destroyed;
 };
@@ -607,9 +609,20 @@ apply_layer_present_on_main(CALayer *parent, CALayer *sub,
    BOOL want_opaque = box->opaque ? YES : NO;
    if (sub.opaque != want_opaque)
       sub.opaque = want_opaque;
-   SEL edr_sel = NSSelectorFromString(@"setWantsExtendedDynamicRangeContent:");
-   if ([sub respondsToSelector:edr_sel])
-      [sub setValue:(box->wants_edr ? @YES : @NO) forKey:@"wantsExtendedDynamicRangeContent"];
+   /* Cache EDR selector lookup once and apply only on first present or state change. */
+   if (!box->edr_applied || box->applied_edr != box->wants_edr) {
+      static SEL edr_sel = NULL;
+      static dispatch_once_t edr_once;
+      dispatch_once(&edr_once, ^{
+         edr_sel = NSSelectorFromString(@"setWantsExtendedDynamicRangeContent:");
+      });
+      if (edr_sel && [sub respondsToSelector:edr_sel]) {
+         [sub setValue:(box->wants_edr ? @YES : @NO)
+                forKey:@"wantsExtendedDynamicRangeContent"];
+      }
+      box->edr_applied = true;
+      box->applied_edr = box->wants_edr;
+   }
    CGRect pb = parent.bounds;
    if (!CGRectEqualToRect(sub.frame, pb))
       sub.frame = pb;
