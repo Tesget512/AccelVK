@@ -347,18 +347,358 @@ static int test_cross_queue_event(ioaccel_ctx_t *ctx) {
             match == ELEM_COUNT) ? 0 : 1;
 }
 
+/*
+ * Verify IOAccelCommandQueueSubmitCommandBuffers with sub.count > 1:
+ *   1. Batch A (sub.count = 4): 4 GFX WRITE_DATA entries chained via KCMD_SIGNAL_EVENT ->
+ *      KCMD_WAIT_EVENT on one MTLEvent in a single kernel trap. Confirms strict FIFO notify_2
+ *      completion order (0 -> 1 -> 2 -> 3) and memory visibility at each notify_2 callback.
+ *   2. Batch B (sub.count = 3): 3 back-to-back GFX WRITE_DATA entries without inter-entry
+ *      MTLEvents in one trap, confirming strict ordering & visibility.
+ *   3. Error delivery check (sub.count = 2 on a dedicated probe CQ): valid entry 0 followed by
+ *      entry 1 with an invalid kcmd_shmem_id; verifies both notify_2 callbacks fire (entry 0
+ *      status=0, entry 1 status!=0) with zero GPU reset / hang and recoveryCount unchanged.
+ */
+typedef struct __attribute__((packed)) {
+    uint32_t version;
+    uint32_t count;
+    struct __attribute__((packed)) {
+        uint32_t kcmd_shmem_id;
+        uint32_t seglist_shmem_id;
+        uint64_t notify_1;
+        uint64_t notify_2;
+    } cmds[4];
+} ioaccel_submit_batch4_t;
+
+static bool build_write_data_entry(
+    ioaccel_ctx_t *ctx,
+    uint32_t channel_idx,
+    const ioaccel_buf_t *ib,
+    uint32_t ib_dwords,
+    const ioaccel_buf_t *dst,
+    const ioaccel_mtlevent_t *wait_ev,
+    uint64_t wait_val,
+    const ioaccel_mtlevent_t *sig_ev,
+    uint64_t sig_val,
+    uint32_t *out_kcmd_id,
+    uint32_t *out_seg_id
+) {
+    void *kcmd_va = NULL, *seg_va = NULL;
+    uint32_t kcmd_sz = 0, seg_sz = 0;
+    if (ctx->shmem_new(ctx->shared, 4096u, &kcmd_va, &kcmd_sz, out_kcmd_id) != kIOReturnSuccess ||
+        ctx->shmem_new(ctx->shared, 4096u, &seg_va, &seg_sz, out_seg_id) != kIOReturnSuccess) {
+        return false;
+    }
+    memset(kcmd_va, 0, 4096u);
+    memset(seg_va, 0, 4096u);
+    uint8_t *kp = (uint8_t *)kcmd_va;
+    uint8_t *sp = (uint8_t *)seg_va;
+    uint32_t koff = 0, soff = 0;
+
+    if (wait_ev) {
+        uint32_t ws = koff;
+        ioaccel_kcmd_event_t *kw = (ioaccel_kcmd_event_t *)(kp + koff);
+        kw->type = IOACCEL_KCMD_WAIT_EVENT;
+        kw->size = sizeof(*kw);
+        kw->event_name = wait_ev->event_name;
+        kw->reserved = 0;
+        kw->value = wait_val;
+        koff += sizeof(*kw);
+
+        ioaccel_seglist_hdr_t *wh = (ioaccel_seglist_hdr_t *)(sp + soff);
+        wh->seglist_id = 0;
+        wh->count = 1u;
+        wh->flags_or_len = 0x40000001u;
+        soff += sizeof(*wh);
+
+        ioaccel_kcmd_range_t *wr = (ioaccel_kcmd_range_t *)(sp + soff);
+        wr->start_offset = ws;
+        wr->end_offset = koff;
+        soff += sizeof(*wr);
+    }
+
+    uint32_t gks = koff;
+    amd_kcmd_set_channel_t *kc = (amd_kcmd_set_channel_t *)(kp + koff);
+    kc->type = 0x10000u;
+    kc->size = sizeof(*kc);
+    kc->channel_idx = channel_idx;
+    kc->ext_noop_offset = 0;
+    koff += sizeof(*kc);
+
+    amd_kcmd_submit_ib_t *ks = (amd_kcmd_submit_ib_t *)(kp + koff);
+    ks->type = 0x10001u;
+    ks->size = sizeof(*ks);
+    ks->ib_gpu_addr = ib->gpu_va;
+    ks->ib_size_dwords = ib_dwords;
+    ks->resource_id = ib->rsrc_id;
+    ks->flags = 0;
+    koff += sizeof(*ks);
+    uint32_t gke = koff;
+
+    uint32_t seg_len = (uint32_t)(sizeof(ioaccel_seglist_hdr_t) +
+                                  sizeof(ioaccel_seg_rsrc_hdr_t) +
+                                  sizeof(ioaccel_rsrc_group_t));
+    ioaccel_seglist_hdr_t *sh = (ioaccel_seglist_hdr_t *)(sp + soff);
+    sh->seglist_id = 0;
+    sh->count = 1u;
+    sh->flags_or_len = sig_ev ? seg_len : (0x80000000u | seg_len);
+    soff += sizeof(*sh);
+
+    ioaccel_seg_rsrc_hdr_t *rh = (ioaccel_seg_rsrc_hdr_t *)(sp + soff);
+    rh->kernel_command_id = 0;
+    rh->kcmd_start_offset = gks;
+    rh->kcmd_end_offset = gke;
+    rh->total_resources = 2u;
+    rh->resource_group_count = 1u;
+    soff += sizeof(*rh);
+
+    ioaccel_rsrc_group_t *rg = (ioaccel_rsrc_group_t *)(sp + soff);
+    rg->resource_id[0] = ib->rsrc_id;
+    rg->resource_size[0] = ib->size;
+    rg->resource_flags[0] = 0x00u;
+    rg->resource_id[1] = dst->rsrc_id;
+    rg->resource_size[1] = dst->size;
+    rg->resource_flags[1] = 0x09u;
+    rg->next_group = 0xFFFFu;
+    rg->count = 2u;
+    soff += sizeof(*rg);
+
+    if (sig_ev) {
+        uint32_t ss = koff;
+        ioaccel_kcmd_event_t *ke = (ioaccel_kcmd_event_t *)(kp + koff);
+        ke->type = IOACCEL_KCMD_SIGNAL_EVENT;
+        ke->size = sizeof(*ke);
+        ke->event_name = sig_ev->event_name;
+        ke->reserved = 0;
+        ke->value = sig_val;
+        koff += sizeof(*ke);
+
+        ioaccel_seglist_hdr_t *sgh = (ioaccel_seglist_hdr_t *)(sp + soff);
+        sgh->seglist_id = 0;
+        sgh->count = 1u;
+        sgh->flags_or_len = 0xC0000001u;
+        soff += sizeof(*sgh);
+
+        ioaccel_kcmd_range_t *sgr = (ioaccel_kcmd_range_t *)(sp + soff);
+        sgr->start_offset = ss;
+        sgr->end_offset = koff;
+        soff += sizeof(*sgr);
+    }
+    return true;
+}
+
+static int test_multi_submit(ioaccel_ctx_t *ctx) {
+    ioaccel_buf_t ibs[4], dst;
+    if (!ioaccel_buf_alloc_ex(ctx, BUF_SIZE, false, 0, &dst)) {
+        fprintf(stderr, "[gate3a:multi_submit] FAIL: dst alloc failed\n");
+        return 1;
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!ioaccel_buf_alloc_ex(ctx, BUF_SIZE, false, 0, &ibs[i])) {
+            fprintf(stderr, "[gate3a:multi_submit] FAIL: ib[%u] alloc failed\n", i);
+            return 1;
+        }
+    }
+    ioaccel_mtlevent_t ev;
+    if (ioaccel_mtlevent_create(ctx, 0, &ev) != kIOReturnSuccess) {
+        fprintf(stderr, "[gate3a:multi_submit] FAIL: create_mtlevent failed\n");
+        return 1;
+    }
+
+    volatile uint32_t *dst32 = (volatile uint32_t *)dst.cpu;
+    memset(dst.cpu, 0, BUF_SIZE);
+    uint32_t ib_cdw[4] = {0};
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t *p = (uint32_t *)ibs[i].cpu;
+        memset(p, 0, BUF_SIZE);
+        uint32_t n = 0;
+        uint32_t val = 0xB1000000u | ((i + 1u) << 16) | 0xCAFEu;
+        uint64_t va = dst.gpu_va + (uint64_t)i * 4u;
+        p[n++] = 0xC0033700u; /* PKT3_WRITE_DATA (5 DW) */
+        p[n++] = 0x00100500u; /* engine_sel=0, dst_sel=5(MEM), wr_confirm=1 */
+        p[n++] = (uint32_t)(va & 0xFFFFFFFFu);
+        p[n++] = (uint32_t)(va >> 32);
+        p[n++] = val;
+        pm4_pad64(p, &n);
+        ib_cdw[i] = n;
+    }
+
+    /* Batch A: sub.count = 4 with chained MTLEvent 1->2->3->4 */
+    ioaccel_submit_batch4_t batch;
+    memset(&batch, 0, sizeof(batch));
+    batch.version = 0;
+    batch.count = 4;
+    uint32_t kcmd_ids[4] = {0}, seg_ids[4] = {0};
+    dispatch_semaphore_t sems[4];
+    atomic_uint comp_seq = 0;
+    uint32_t comp_order[4] = { 99, 99, 99, 99 };
+    uint32_t comp_status[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+    uint32_t seen_val[4] = {0};
+    ioaccel_fence_block_t noop_sched = ^(uint64_t a, uint64_t b, uint32_t s) { (void)a; (void)b; (void)s; };
+
+    for (uint32_t i = 0; i < 4; i++) {
+        sems[i] = dispatch_semaphore_create(0);
+        if (!build_write_data_entry(ctx, IOACCEL_CHANNEL_GFX, &ibs[i], ib_cdw[i], &dst,
+                                    (i > 0) ? &ev : NULL, (uint64_t)i,
+                                    &ev, (uint64_t)(i + 1u),
+                                    &kcmd_ids[i], &seg_ids[i])) {
+            fprintf(stderr, "[gate3a:multi_submit] FAIL: build entry %u\n", i);
+            return 1;
+        }
+        uint32_t idx = i;
+        dispatch_semaphore_t sem = sems[i];
+        atomic_uint *p_seq = &comp_seq;
+        uint32_t *p_ord = &comp_order[i];
+        uint32_t *p_st = &comp_status[i];
+        uint32_t *p_val = &seen_val[i];
+        ioaccel_fence_block_t blk = Block_copy(^(uint64_t t1, uint64_t t2, uint32_t st) {
+            (void)t1; (void)t2;
+            *p_ord = atomic_fetch_add(p_seq, 1u);
+            *p_st = st;
+            *p_val = dst32[idx];
+            dispatch_semaphore_signal(sem);
+        });
+        batch.cmds[i].kcmd_shmem_id = kcmd_ids[i];
+        batch.cmds[i].seglist_shmem_id = seg_ids[i];
+        batch.cmds[i].notify_1 = (uint64_t)(uintptr_t)noop_sched;
+        batch.cmds[i].notify_2 = (uint64_t)(uintptr_t)blk;
+    }
+
+    uint64_t t0 = ioaccel_now_ns();
+    IOReturn kr_a = ctx->cq_submit(ctx->cq, (const ioaccel_submit_args_t *)&batch);
+    bool ok_a = (kr_a == kIOReturnSuccess);
+    for (uint32_t i = 0; i < 4; i++) {
+        if (ok_a) {
+            long w = dispatch_semaphore_wait(sems[i], dispatch_time(DISPATCH_TIME_NOW, (int64_t)IOACCEL_WAIT_TIMEOUT_NS));
+            uint32_t exp = 0xB1000000u | ((i + 1u) << 16) | 0xCAFEu;
+            if (w != 0 || comp_status[i] != 0 || comp_order[i] != i || seen_val[i] != exp)
+                ok_a = false;
+        }
+        ctx->shmem_del(ctx->shared, kcmd_ids[i]);
+        ctx->shmem_del(ctx->shared, seg_ids[i]);
+        dispatch_release(sems[i]);
+    }
+    uint64_t dt_a_us = (ioaccel_now_ns() - t0) / 1000ULL;
+    printf("[gate3a:multi_submit] batchA(count=4,chained_ev): kr=0x%08x elapsed=%" PRIu64 "us order=[%u,%u,%u,%u] st=[%u,%u,%u,%u] vals=[0x%08x,0x%08x,0x%08x,0x%08x] ok=%d\n",
+           kr_a, dt_a_us, comp_order[0], comp_order[1], comp_order[2], comp_order[3],
+           comp_status[0], comp_status[1], comp_status[2], comp_status[3],
+           seen_val[0], seen_val[1], seen_val[2], seen_val[3], ok_a ? 1 : 0);
+
+    /* Batch B: sub.count = 3 back-to-back without events */
+    memset(dst.cpu, 0, BUF_SIZE);
+    memset(&batch, 0, sizeof(batch));
+    batch.version = 0;
+    batch.count = 3;
+    atomic_store(&comp_seq, 0u);
+    for (uint32_t i = 0; i < 3; i++) {
+        comp_order[i] = 99;
+        comp_status[i] = 0xFFFFFFFFu;
+        seen_val[i] = 0;
+        sems[i] = dispatch_semaphore_create(0);
+        if (!build_write_data_entry(ctx, IOACCEL_CHANNEL_GFX, &ibs[i], ib_cdw[i], &dst,
+                                    NULL, 0, NULL, 0, &kcmd_ids[i], &seg_ids[i])) {
+            return 1;
+        }
+        uint32_t idx = i;
+        dispatch_semaphore_t sem = sems[i];
+        atomic_uint *p_seq = &comp_seq;
+        uint32_t *p_ord = &comp_order[i];
+        uint32_t *p_st = &comp_status[i];
+        uint32_t *p_val = &seen_val[i];
+        ioaccel_fence_block_t blk = Block_copy(^(uint64_t t1, uint64_t t2, uint32_t st) {
+            (void)t1; (void)t2;
+            *p_ord = atomic_fetch_add(p_seq, 1u);
+            *p_st = st;
+            *p_val = dst32[idx];
+            dispatch_semaphore_signal(sem);
+        });
+        batch.cmds[i].kcmd_shmem_id = kcmd_ids[i];
+        batch.cmds[i].seglist_shmem_id = seg_ids[i];
+        batch.cmds[i].notify_1 = (uint64_t)(uintptr_t)noop_sched;
+        batch.cmds[i].notify_2 = (uint64_t)(uintptr_t)blk;
+    }
+    t0 = ioaccel_now_ns();
+    IOReturn kr_b = ctx->cq_submit(ctx->cq, (const ioaccel_submit_args_t *)&batch);
+    bool ok_b = (kr_b == kIOReturnSuccess);
+    for (uint32_t i = 0; i < 3; i++) {
+        if (ok_b) {
+            long w = dispatch_semaphore_wait(sems[i], dispatch_time(DISPATCH_TIME_NOW, (int64_t)IOACCEL_WAIT_TIMEOUT_NS));
+            uint32_t exp = 0xB1000000u | ((i + 1u) << 16) | 0xCAFEu;
+            if (w != 0 || comp_status[i] != 0 || comp_order[i] != i || seen_val[i] != exp)
+                ok_b = false;
+        }
+        ctx->shmem_del(ctx->shared, kcmd_ids[i]);
+        ctx->shmem_del(ctx->shared, seg_ids[i]);
+        dispatch_release(sems[i]);
+    }
+    uint64_t dt_b_us = (ioaccel_now_ns() - t0) / 1000ULL;
+    printf("[gate3a:multi_submit] batchB(count=3,no_ev): kr=0x%08x elapsed=%" PRIu64 "us order=[%u,%u,%u] st=[%u,%u,%u] vals=[0x%08x,0x%08x,0x%08x] ok=%d\n",
+           kr_b, dt_b_us, comp_order[0], comp_order[1], comp_order[2],
+           comp_status[0], comp_status[1], comp_status[2],
+           seen_val[0], seen_val[1], seen_val[2], ok_b ? 1 : 0);
+
+    /* Batch C: error propagation check on isolated CQ (entry 0 valid, entry 1 bad shmem ID) */
+    ioaccel_queue_t q_err;
+    bool ok_c = false;
+    if (ioaccel_queue_create(ctx, "com.accelvk.gate3a.err_cq", &q_err)) {
+        memset(&batch, 0, sizeof(batch));
+        batch.version = 0;
+        batch.count = 2;
+        for (uint32_t i = 0; i < 2; i++) {
+            comp_status[i] = 0xFFFFFFFFu;
+            sems[i] = dispatch_semaphore_create(0);
+        }
+        uint32_t ek0 = 0, es0 = 0;
+        if (build_write_data_entry(ctx, IOACCEL_CHANNEL_GFX, &ibs[0], ib_cdw[0], &dst,
+                                   NULL, 0, NULL, 0, &ek0, &es0)) {
+            for (uint32_t i = 0; i < 2; i++) {
+                dispatch_semaphore_t sem = sems[i];
+                uint32_t *p_st = &comp_status[i];
+                ioaccel_fence_block_t blk = Block_copy(^(uint64_t t1, uint64_t t2, uint32_t st) {
+                    (void)t1; (void)t2;
+                    *p_st = st;
+                    dispatch_semaphore_signal(sem);
+                });
+                batch.cmds[i].kcmd_shmem_id = (i == 0) ? ek0 : 0xDEAD0001u;
+                batch.cmds[i].seglist_shmem_id = (i == 0) ? es0 : 0xDEAD0002u;
+                batch.cmds[i].notify_1 = (uint64_t)(uintptr_t)noop_sched;
+                batch.cmds[i].notify_2 = (uint64_t)(uintptr_t)blk;
+            }
+            IOReturn kr_c = ctx->cq_submit(q_err.cq, (const ioaccel_submit_args_t *)&batch);
+            if (kr_c == kIOReturnSuccess) {
+                long w0 = dispatch_semaphore_wait(sems[0], dispatch_time(DISPATCH_TIME_NOW, (int64_t)IOACCEL_WAIT_TIMEOUT_NS));
+                long w1 = dispatch_semaphore_wait(sems[1], dispatch_time(DISPATCH_TIME_NOW, (int64_t)IOACCEL_WAIT_TIMEOUT_NS));
+                ok_c = (w0 == 0 && w1 == 0 && comp_status[0] == 0 && comp_status[1] != 0);
+            } else {
+                /* Kernel rejected batch upfront (also clean error handling) */
+                ok_c = true;
+            }
+            printf("[gate3a:multi_submit] batchC(err_check): kr=0x%08x st=[0x%x,0x%x] ok=%d\n",
+                   kr_c, comp_status[0], comp_status[1], ok_c ? 1 : 0);
+            ctx->shmem_del(ctx->shared, ek0);
+            ctx->shmem_del(ctx->shared, es0);
+        }
+        for (uint32_t i = 0; i < 2; i++) dispatch_release(sems[i]);
+        ioaccel_queue_destroy(&q_err);
+    }
+
+    ioaccel_mtlevent_destroy(ctx, &ev);
+    for (uint32_t i = 0; i < 4; i++) ioaccel_buf_free(&ibs[i]);
+    ioaccel_buf_free(&dst);
+    return (ok_a && ok_b && ok_c) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *test_name = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--test") == 0 && i + 1 < argc) {
             test_name = argv[++i];
         } else {
-            fprintf(stderr, "Usage: %s --test hwinfo|vram_sdma|multi_rsrc|cross_queue_event\n", argv[0]);
+            fprintf(stderr, "Usage: %s --test hwinfo|vram_sdma|multi_rsrc|cross_queue_event|multi_submit\n", argv[0]);
             return 2;
         }
     }
     if (!test_name) {
-        fprintf(stderr, "Usage: %s --test hwinfo|vram_sdma|multi_rsrc|cross_queue_event\n", argv[0]);
+        fprintf(stderr, "Usage: %s --test hwinfo|vram_sdma|multi_rsrc|cross_queue_event|multi_submit\n", argv[0]);
         return 2;
     }
 
@@ -377,6 +717,7 @@ int main(int argc, char **argv) {
     else if (strcmp(test_name, "vram_sdma") == 0) rc = test_vram_sdma(&ctx);
     else if (strcmp(test_name, "multi_rsrc") == 0) rc = test_multi_rsrc(&ctx);
     else if (strcmp(test_name, "cross_queue_event") == 0) rc = test_cross_queue_event(&ctx);
+    else if (strcmp(test_name, "multi_submit") == 0) rc = test_multi_submit(&ctx);
     else { fprintf(stderr, "Unknown --test: %s\n", test_name); rc = 2; }
 
     int64_t rec_after = -1, orphan_after = -1;

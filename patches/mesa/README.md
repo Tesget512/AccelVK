@@ -15,11 +15,12 @@
 | `0005` | `0005-radv-macos-batched-sdma-shader-upload.patch` | 5 | Defaults macOS shader arenas to Private VRAM (`shader_use_invisible_vram`, opt-out `ACCELVK_NO_DMASHADERS=1`) and adds lazy batched SDMA shader upload (`1 MiB / 256 shaders` per submit, opt-out `ACCELVK_NO_SHADER_UPLOAD_BATCH=1`) with flush barriers in `radv_shader.c` and `radv_queue.c` | Self-contained performance optimization; independently reversible (`git apply --reverse`) |
 | `0006` | `0006-vk-pipeline-cache-skip-evict-on-device-lost.patch` | 1 | Guards `disk_cache_remove()` in `vk_pipeline_cache_lookup_object()` so `VK_ERROR_DEVICE_LOST` shader-upload deserialization failures after a GPU reset never evict healthy disk cache entries | Self-contained stability fix; independently reversible (`git apply --reverse`) |
 | `0007` | `0007-radv-cmd-recording-and-reset-fast-paths.patch` | 5 | Precomputes `radv_image.l2_incoherent_first_mip` and inlines `radv_image_is_l2_coherent()`, adds `radeon_winsys.all_bos_resident` short-circuit in `radv_cs_add_buffer()`, and avoids redundant zeroing of `meta` / inactive `render` / `dynamic.vk` in `radv_reset_cmd_buffer()` | Self-contained CPU hot-path optimization; disjoint from all other patches (0 shared files) |
+| `0008` | `0008-radv-macos-eop-guaranteed-wait-preamble.patch` | 2 | Adds `radeon_winsys.wait_sync_guarantees_eop` so `radv_queue_submit_normal()` uses `initial_preamble_cs` (keeping full ICACHE/SMEM/VMEM/GL1/GL2/GLM invalidation while omitting redundant `VS/PS/CS_PARTIAL_FLUSH` shader drains) when the winsys enforces producer EOP completion on waited syncs (`AMDRadeonX6000.kext` `KCMD_WAIT_EVENT`) | Self-contained preamble optimization; cleanly separates from `0003`/`0005` (`radv_queue.c`) and `0007` (`radv_radeon_winsys.h`) |
 
 Total coverage: **42 unique upstream Mesa files**, zero line-level overlap across patches.
 
 ## Upstream Mesa Upgrade Workflow
 
 1. Update `MESA_COMMIT` in `scripts/build_radv_macos.sh`.
-2. Rebase and verify each patch sequentially in order (`0001` -> `0007`) against a clean detached worktree of the new upstream commit.
+2. Rebase and verify each patch sequentially in order (`0001` -> `0008`) against a clean detached worktree of the new upstream commit.
 3. Verify byte-for-byte equivalence between the cleanly patched worktree and `third_party/mesa`, then run `./scripts/build_radv_macos.sh --with-loader`, `./scripts/package_release.sh`, and Gates 1–5G.

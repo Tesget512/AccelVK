@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+# AccelVK Mesa Patch 0008: Skip redundant preamble partial flushes when waited syncs guarantee EOP
+#
+# Scope:
+# - Add radeon_winsys.wait_sync_guarantees_eop flag for winsys backends whose waited sync
+#   primitives enforce full producer EOP completion before scheduling the consumer IB
+#   (e.g. AMDRadeonX6000.kext AMDSWScheduler::advance KCMD_WAIT_EVENT waiting on producer
+#   post-IB RELEASE_MEM CACHE_FLUSH_AND_INV_TS_EVENT).
+# - In radv_queue_submit_normal(), select initial_preamble_cs instead of
+#   initial_full_flush_preamble_cs when wait_sync_guarantees_eop is true, keeping full
+#   cache invalidation (ICACHE/SMEM/VMEM/GL1/GL2/GLM) while eliminating redundant
+#   VS/PS/CS_PARTIAL_FLUSH shader drains on waited GFX submissions.
+
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index 1111111..2222222 100644
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -1706,9 +1706,11 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+    }
+ 
+    /* For fences on the same queue/vm amdgpu doesn't wait till all processing is finished
+-    * before starting the next cmdbuffer, so we need to do it here.
++    * before starting the next cmdbuffer, so we need to do it here. When the winsys
++    * guarantees EOP completion before starting any IB waiting on a sync primitive,
++    * initial_preamble_cs suffices without redundant VS/PS/CS partial flushes.
+     */
+-   const bool need_wait = wait_count > 0;
++   const bool need_wait = wait_count > 0 && !device->ws->wait_sync_guarantees_eop;
+    unsigned num_initial_preambles = 0;
+    unsigned num_continue_preambles = 0;
+    unsigned num_postambles = 0;
+diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
+index 1111111..2222222 100644
+--- a/src/amd/vulkan/radv_radeon_winsys.h
++++ b/src/amd/vulkan/radv_radeon_winsys.h
+@@ -291,6 +291,12 @@ struct radeon_winsys {
+                          uint32_t wait_count, const struct vk_sync_wait *waits, uint32_t signal_count,
+                          const struct vk_sync_signal *signals);
+ 
++   /* True when waited sync primitives in cs_submit() already guarantee full EOP completion
++    * of the producer before the consumer IB begins executing (e.g. AMDRadeonX6000
++    * KCMD_WAIT_EVENT), so initial_preamble_cs does not need extra VS/PS/CS_PARTIAL_FLUSH.
++    */
++   bool wait_sync_guarantees_eop;
++
+    void (*cs_add_buffer)(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo);
+ 
+    void (*cs_execute_secondary)(struct ac_cmdbuf *parent, struct ac_cmdbuf *child, bool allow_ib2);

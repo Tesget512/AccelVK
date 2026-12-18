@@ -3613,6 +3613,19 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    ws->base.buffer_virtual_bind = radv_ioaccel_buffer_virtual_bind;
    ws->base.buffer_make_resident = radv_ioaccel_buffer_make_resident;
    ws->base.all_bos_resident = true;
+   {
+      const char *full_flush_env = getenv("ACCELVK_FULL_PREAMBLE_FLUSH");
+      const bool force_full_flush = (full_flush_env && full_flush_env[0] == '1');
+      /* On AMDRadeonX6000.kext (GFX10/10.3 RDNA1+RDNA2), AMDSWScheduler::advance enforces every
+       * KCMD_WAIT_EVENT as a hard EOP barrier (waiting for producer post-IB RELEASE_MEM
+       * CACHE_FLUSH_AND_INV_TS_EVENT + GLV/GL1/GL2 WB+INV before queuing the consumer IB),
+       * so RADV initial_preamble_cs (keeping full ICACHE/SMEM/VMEM/GL1/GL2/GLM invalidation)
+       * does not need redundant VS/PS/CS_PARTIAL_FLUSH stalls unless ACCELVK_FULL_PREAMBLE_FLUSH=1.
+       */
+      if (!force_full_flush && ws->backend->drv_family == RADV_IOACCEL_DRV_X6000) {
+         ws->base.wait_sync_guarantees_eop = true;
+      }
+   }
    ws->base.ctx_create = radv_ioaccel_ctx_create;
    ws->base.ctx_destroy = radv_ioaccel_ctx_destroy;
    ws->base.ctx_wait_idle = radv_ioaccel_ctx_wait_idle;
