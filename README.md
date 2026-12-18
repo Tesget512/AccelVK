@@ -18,7 +18,7 @@ Vulkan 1.4 App  /  Windows DX12 Game (Wine + vkd3d-proton 3.2)
                           │
                           ▼
        AccelVK ICD (libvulkan_radeon.dylib — Mesa RADV + ACO)
-         ├── src/winsys_ioaccel/   (PM4 / SDMA / 4 MiB Slab / MTLEvent Timeline)
+         ├── src/winsys_ioaccel/   (PM4 / SDMA / 15-Pool Layered Slab / MTLEvent Timeline)
          └── src/wsi_macos/        (Zero-copy IOSurface + persistent CALayer + maintenance1/present_wait)
                           │
                           ▼  (PrivateFramework IOAccelerator — ZERO Metal.framework)
@@ -28,7 +28,7 @@ Vulkan 1.4 App  /  Windows DX12 Game (Wine + vkd3d-proton 3.2)
                   AMD RDNA2 / RDNA1 Hardware
 ```
 
-For full design details (IOAccelerator ABI, 4 MiB Slab Suballocator, `IOAccelResourceGroup` residency contract, native 64-bit `IOAccelMTLEvent` timeline semaphores, shared-ring GFX state-restore postamble, and zero-copy WSI), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/GATE3A_WINSYS_ABI.md](docs/GATE3A_WINSYS_ABI.md).
+For full design details (IOAccelerator ABI, 15-pool layered BO slab suballocator, `IOAccelResourceGroup` residency contract, native 64-bit `IOAccelMTLEvent` timeline semaphores + CPU-only `VkFence`, shared-ring GFX state-restore postamble, and zero-copy WSI), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/GATE3A_WINSYS_ABI.md](docs/GATE3A_WINSYS_ABI.md).
 
 ---
 
@@ -174,6 +174,8 @@ export ACCELVK_INFO_LOG=1
 | `ACCELVK_GPU_INDEX` | unset (all) | Expose only AMD GPU index `N` (`0, 1, ...`) on multi-GPU / eGPU systems |
 | `ACCELVK_INFO_LOG` | `0` | Set `1` to log probed PCI ID, architecture, CU/TCC/RB topology, `GB_ADDR_CONFIG`, and `address32_hi` |
 | `ACCELVK_NO_DMASHADERS` | `0` | Set `1` to keep RADV shader arenas in GTT instead of Private VRAM (enabled by default on macOS) |
+| `ACCELVK_FULL_PREAMBLE_FLUSH` | `0` | Set `1` to restore `initial_full_flush_preamble_cs` (`VS/PS/CS_PARTIAL_FLUSH`) on waited GFX submissions |
+| `ACCELVK_NO_LARGE_SLAB` | `0` | Set `1` to disable large 64 MiB VRAM/GTT slab pools (`VRAM_64_LARGE` / `GTT_WC_MED`) and revert to smaller pool ceilings |
 | `ACCELVK_DISABLE_RT` | `0` | Set `1` to disable Vulkan ray tracing extensions on macOS (native GFX10.3+ hardware RT is enabled by default) |
 | `ACCELVK_SW_RT` | `0` | Set `1` (or set `RADV_EXPERIMENTAL=emulate_rt`) to fall back to software BVH traversal instead of hardware `image_bvh64_intersect_ray` |
 | `ACCELVK_WSI_STATS` | `0` | Set `1` to print 1 Hz WSI presentation FPS and swapchain lifecycle summaries |
@@ -185,5 +187,5 @@ export ACCELVK_INFO_LOG=1
 ## Licensing & Clean-Room Compliance
 
 - **Self-Authored Code (`src/`, `probes/`, `scripts/`, `Makefile`)**: Licensed under **GNU General Public License v3.0 only (`GPL-3.0-only`)**. See [LICENSE](LICENSE).
-- **Upstream Mesa Patch Series (`patches/mesa/0001-*.patch` – `0005-*.patch`, see [patches/mesa/README.md](patches/mesa/README.md))**: Licensed under upstream Mesa's **MIT** license (unidirectionally compatible with GPL-3.0). Combined binary distributions (`libvulkan_radeon.dylib`) are distributed under **GPL-3.0-only**.
+- **Upstream Mesa Patch Series (`patches/mesa/0001-*.patch` – `0008-*.patch`, see [patches/mesa/README.md](patches/mesa/README.md))**: Licensed under upstream Mesa's **MIT** license (unidirectionally compatible with GPL-3.0). Combined binary distributions (`libvulkan_radeon.dylib`) are distributed under **GPL-3.0-only**.
 - **Clean-Room Interoperability Policy**: All code in AccelVK is developed strictly from public AMD ISA/PM4 documentation, upstream MIT-licensed Mesa, and objective ABI interoperability facts. No Apple closed-source decompiled code or incompatible/restricted-license third-party code is included, and no macOS system files, kexts, SIP protections, or entitlements are modified or bypassed. See [AGENTS.md](AGENTS.md).

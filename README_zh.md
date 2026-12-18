@@ -18,7 +18,7 @@ Vulkan 1.4 应用 / Windows DX12 游戏（Wine + vkd3d-proton 3.2）
                           │
                           ▼
        AccelVK ICD（libvulkan_radeon.dylib — Mesa RADV + ACO）
-         ├── src/winsys_ioaccel/   （PM4 / SDMA / 4 MiB Slab / MTLEvent Timeline）
+         ├── src/winsys_ioaccel/   （PM4 / SDMA / 15 池分层 Slab / MTLEvent Timeline）
          └── src/wsi_macos/        （零拷贝 IOSurface + 持久化 CALayer + maintenance1/present_wait）
                           │
                           ▼  （PrivateFramework IOAccelerator — 零 Metal.framework）
@@ -28,7 +28,7 @@ Vulkan 1.4 应用 / Windows DX12 游戏（Wine + vkd3d-proton 3.2）
                   AMD RDNA2 / RDNA1 硬件
 ```
 
-完整架构与内核交互契约（`IOAccelerator` ABI、4 MiB Slab 子分配器、`IOAccelResourceGroup` 活跃驻留契约、原生 64 位 `IOAccelMTLEvent` 时间轴信号量、共享环 GFX 状态恢复后导与零拷贝 WSI）请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/GATE3A_WINSYS_ABI.md](docs/GATE3A_WINSYS_ABI.md)。
+完整架构与内核交互契约（`IOAccelerator` ABI、15 池分层 BO Slab 子分配器、`IOAccelResourceGroup` 活跃驻留契约、原生 64 位 `IOAccelMTLEvent` 时间轴信号量与 CPU-only `VkFence`、共享环 GFX 状态恢复后导与零拷贝 WSI）请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/GATE3A_WINSYS_ABI.md](docs/GATE3A_WINSYS_ABI.md)。
 
 ---
 
@@ -174,6 +174,8 @@ export ACCELVK_INFO_LOG=1
 | `ACCELVK_GPU_INDEX` | 未设置（枚举全部） | 在多卡 / eGPU 系统中仅暴露索引为 `N`（`0, 1, ...`）的 AMD 显卡 |
 | `ACCELVK_INFO_LOG` | `0` | 设为 `1` 在启动时打印探测到的 PCI ID、架构代际、CU/TCC/RB 拓扑、`GB_ADDR_CONFIG` 与 `address32_hi` |
 | `ACCELVK_NO_DMASHADERS` | `0` | 设为 `1` 将 RADV 着色器缓冲区保留在 GTT 而非私有 VRAM（macOS 默认开启私有 VRAM） |
+| `ACCELVK_FULL_PREAMBLE_FLUSH` | `0` | 设为 `1` 在含等待的 GFX 提交上恢复 `initial_full_flush_preamble_cs`（保留 `VS/PS/CS_PARTIAL_FLUSH`） |
+| `ACCELVK_NO_LARGE_SLAB` | `0` | 设为 `1` 关闭 64 MiB 大尺寸 VRAM/GTT Slab 池（`VRAM_64_LARGE` / `GTT_WC_MED`），回退至较小池上限 |
 | `ACCELVK_DISABLE_RT` | `0` | 设为 `1` 关闭 macOS Vulkan 光追扩展（GFX10.3+ 原生硬件光追默认开启） |
 | `ACCELVK_SW_RT` | `0` | 设为 `1`（或设置 `RADV_EXPERIMENTAL=emulate_rt`）回退至软件 BVH 遍历，替代硬件 `image_bvh64_intersect_ray` |
 | `ACCELVK_WSI_STATS` | `0` | 设为 `1` 输出 1 Hz WSI 呈现帧率与 Swapchain 生命周期统计 |
@@ -185,5 +187,5 @@ export ACCELVK_INFO_LOG=1
 ## 开源协议与 Clean-Room 合规声明
 
 - **全部自研代码（`src/`、`probes/`、`scripts/`、`Makefile`）**：严格采用 **GNU General Public License v3.0 only（`GPL-3.0-only`）** 开源，详见 [LICENSE](LICENSE)。
-- **上游 Mesa 分层补丁序列（`patches/mesa/0001-*.patch` – `0005-*.patch`，详见 [patches/mesa/README.md](patches/mesa/README.md)）**：沿用上游 Mesa 的 **MIT** 协议（与 GPL-3.0 单向兼容）；编译产出的完整动态库（`libvulkan_radeon.dylib`）整体按 **`GPL-3.0-only`** 分发。
+- **上游 Mesa 分层补丁序列（`patches/mesa/0001-*.patch` – `0008-*.patch`，详见 [patches/mesa/README.md](patches/mesa/README.md)）**：沿用上游 Mesa 的 **MIT** 协议（与 GPL-3.0 单向兼容）；编译产出的完整动态库（`libvulkan_radeon.dylib`）整体按 **`GPL-3.0-only`** 分发。
 - **Clean-Room 互操作性规范**：本仓库所有代码均严格基于公开 AMD ISA/PM4 手册、MIT 许可上游 Mesa 与客观 ABI 互操作事实独立实现，不包含任何 Apple 闭源反编译代码或受限许可证第三方代码，且绝不修改 macOS 系统文件、内核扩展、SIP 或权限签名机制，详见 [AGENTS.md](AGENTS.md)。

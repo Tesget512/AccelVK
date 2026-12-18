@@ -184,6 +184,8 @@ Currently verified on real hardware with **AMD Radeon RX 6750 GRE 12GB (Navi 22)
 - `ACCELVK_GPU_INDEX=<N>`: Select AMD GPU index `N` on multi-GPU / eGPU systems.
 - `ACCELVK_INFO_LOG=1`: Print probed GPU topology (`pci_id`, `CU`, `TCC`, `GB_ADDR_CONFIG`, `address32_hi`) on startup.
 - `ACCELVK_NO_DMASHADERS=1`: Keep RADV shader arenas in GTT instead of Private VRAM.
+- `ACCELVK_FULL_PREAMBLE_FLUSH=1`: Restore `initial_full_flush_preamble_cs` (`VS/PS/CS_PARTIAL_FLUSH`) on waited GFX submissions.
+- `ACCELVK_NO_LARGE_SLAB=1`: Disable 64 MiB large VRAM/GTT slab pools (`VRAM_64_LARGE` / `GTT_WC_MED`) and restore smaller pool ceilings.
 - `ACCELVK_WSI_STATS=1`: Print 1 Hz WSI presentation FPS diagnostics.
 - `ACCELVK_PERF_STATS=1`: Print 2-second Winsys/WSI latency telemetry.
 EOF
