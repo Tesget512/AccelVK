@@ -52,13 +52,17 @@ radv_ioaccel_get_max_gfx_inflight(void)
    return g_max_gfx_inflight;
 }
 
+#define RADV_IOACCEL_INLINE_CS_IBS 2u
+
 struct radv_ioaccel_ib {
    struct radv_ioaccel_bo *bo; /* owned by CS if owned == true */
+   void *cpu_ptr;              /* cached bo->cpu_ptr to avoid cold BO chase on reset/chain */
+   uint64_t va;
+   uint32_t cdw;
+   uint32_t max_dw;            /* cached (bo->alloc_size / 4) - 16 */
    bool owned;
    bool chained_from_prev;     /* GPU jumps here via CHAIN=1 from previous IB */
    bool has_chain_slot;        /* last 4 DWs reserved as PKT3(PKT3_NOP, 2, 0) chain slot */
-   uint64_t va;
-   uint32_t cdw;
 };
 
 struct radv_ioaccel_cs {
@@ -72,6 +76,7 @@ struct radv_ioaccel_cs {
 
    struct radv_ioaccel_bo *ib_buffer;
    struct radv_ioaccel_ib *ib_buffers;
+   struct radv_ioaccel_ib inline_ibs[RADV_IOACCEL_INLINE_CS_IBS];
    unsigned num_ib_buffers;
    unsigned max_num_ib_buffers;
 
@@ -102,11 +107,19 @@ ip_to_ioaccel_channel(enum amd_ip_type ip)
 
 static void
 cs_add_ib_entry(struct radv_ioaccel_cs *cs, struct radv_ioaccel_bo *bo, bool owned,
-                bool chained_from_prev, bool has_chain_slot, uint64_t va, uint32_t cdw)
+                bool chained_from_prev, bool has_chain_slot, uint64_t va, uint32_t cdw,
+                void *cpu_ptr, uint32_t max_dw)
 {
    if (cs->num_ib_buffers == cs->max_num_ib_buffers) {
       unsigned new_max = MAX2(4u, cs->max_num_ib_buffers * 2u);
-      struct radv_ioaccel_ib *arr = realloc(cs->ib_buffers, new_max * sizeof(*arr));
+      struct radv_ioaccel_ib *arr;
+      if (cs->ib_buffers == cs->inline_ibs) {
+         arr = malloc(new_max * sizeof(*arr));
+         if (arr && cs->num_ib_buffers > 0)
+            memcpy(arr, cs->inline_ibs, cs->num_ib_buffers * sizeof(*arr));
+      } else {
+         arr = realloc(cs->ib_buffers, new_max * sizeof(*arr));
+      }
       if (!arr) {
          cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
          return;
@@ -115,18 +128,20 @@ cs_add_ib_entry(struct radv_ioaccel_cs *cs, struct radv_ioaccel_bo *bo, bool own
       cs->max_num_ib_buffers = new_max;
    }
    cs->ib_buffers[cs->num_ib_buffers].bo = bo;
+   cs->ib_buffers[cs->num_ib_buffers].cpu_ptr = cpu_ptr;
+   cs->ib_buffers[cs->num_ib_buffers].va = va;
+   cs->ib_buffers[cs->num_ib_buffers].cdw = cdw;
+   cs->ib_buffers[cs->num_ib_buffers].max_dw = max_dw;
    cs->ib_buffers[cs->num_ib_buffers].owned = owned;
    cs->ib_buffers[cs->num_ib_buffers].chained_from_prev = chained_from_prev;
    cs->ib_buffers[cs->num_ib_buffers].has_chain_slot = has_chain_slot;
-   cs->ib_buffers[cs->num_ib_buffers].va = va;
-   cs->ib_buffers[cs->num_ib_buffers].cdw = cdw;
    cs->num_ib_buffers++;
 }
 
 static inline void
 cs_patch_chain(struct radv_ioaccel_ib *src_ib, uint64_t next_va, uint32_t next_cdw, bool pre_en)
 {
-   uint32_t *buf = (uint32_t *)src_ib->bo->cpu_ptr;
+   uint32_t *buf = (uint32_t *)src_ib->cpu_ptr;
    buf[src_ib->cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
    buf[src_ib->cdw - 3] = (uint32_t)(next_va & 0xFFFFFFFFu);
    buf[src_ib->cdw - 2] = (uint32_t)(next_va >> 32);
@@ -137,7 +152,7 @@ cs_patch_chain(struct radv_ioaccel_ib *src_ib, uint64_t next_va, uint32_t next_c
 static inline void
 cs_clear_chain(struct radv_ioaccel_ib *src_ib)
 {
-   uint32_t *buf = (uint32_t *)src_ib->bo->cpu_ptr;
+   uint32_t *buf = (uint32_t *)src_ib->cpu_ptr;
    buf[src_ib->cdw - 4] = PKT3(PKT3_NOP, 2, 0);
    buf[src_ib->cdw - 3] = 0u;
    buf[src_ib->cdw - 2] = 0u;
@@ -218,6 +233,8 @@ radv_ioaccel_cs_create(struct radeon_winsys *_ws, enum amd_ip_type ip_type, bool
    cs->chain_ib = !is_secondary && (ip_type == AMD_IP_GFX || ip_type == AMD_IP_COMPUTE);
    cs->chained_to = NULL;
    cs->status = VK_SUCCESS;
+   cs->ib_buffers = cs->inline_ibs;
+   cs->max_num_ib_buffers = RADV_IOACCEL_INLINE_CS_IBS;
 
    /* Initial 64 KiB IB chunk */
    if (cs_alloc_new_ib(cs, 64u * 1024u) != VK_SUCCESS) {
@@ -241,7 +258,8 @@ radv_ioaccel_cs_destroy(struct ac_cmdbuf *_cs)
       if (cs->ib_buffers[i].owned && cs->ib_buffers[i].bo)
          cs->ws->base.buffer_destroy(&cs->ws->base, &cs->ib_buffers[i].bo->base);
    }
-   free(cs->ib_buffers);
+   if (cs->ib_buffers != cs->inline_ibs)
+      free(cs->ib_buffers);
    free(cs);
 }
 
@@ -257,15 +275,37 @@ radv_ioaccel_cs_reset(struct ac_cmdbuf *_cs)
    cs->last_cp_dma_header = NULL;
 
    uint64_t last_seq = atomic_load_explicit(&cs->last_submit_seq, memory_order_acquire);
-   uint64_t done_seq = atomic_load_explicit(&cs->ws->completed_seq_ip[cs->hw_ip], memory_order_acquire);
-   bool in_flight = (last_seq > done_seq) &&
-                    !atomic_load_explicit(&cs->ws->device_lost, memory_order_acquire);
+   bool in_flight = false;
+   if (last_seq != 0) {
+      uint64_t done_seq = atomic_load_explicit(&cs->ws->completed_seq_ip[cs->hw_ip], memory_order_acquire);
+      in_flight = (last_seq > done_seq) &&
+                  !atomic_load_explicit(&cs->ws->device_lost, memory_order_acquire);
+   }
+
+   /* Fast path for the common single-IB finalized CS after GPU retirement:
+    * reuse the inline IB entry directly using cached cpu_ptr/max_dw without chasing
+    * the cold struct radv_ioaccel_bo cache line or running two cleanup loops.
+    */
+   if (!in_flight && !cs->ib_buffer && cs->num_ib_buffers == 1 &&
+       cs->ib_buffers[0].owned && cs->ib_buffers[0].bo) {
+      cs->ib_buffer = cs->ib_buffers[0].bo;
+      cs->base.buf = (uint32_t *)cs->ib_buffers[0].cpu_ptr;
+      cs->base.max_dw = cs->ib_buffers[0].max_dw;
+      cs->num_ib_buffers = 0;
+      if (last_seq != 0)
+         atomic_store_explicit(&cs->last_submit_seq, 0, memory_order_release);
+      return;
+   }
 
    /* Keep one owned IB buffer for reuse only when previous GPU submission has retired */
+   void *reused_cpu_ptr = NULL;
+   uint32_t reused_max_dw = 0;
    if (!cs->ib_buffer && !in_flight) {
       for (int i = (int)cs->num_ib_buffers - 1; i >= 0; i--) {
          if (cs->ib_buffers[i].owned && cs->ib_buffers[i].bo) {
             cs->ib_buffer = cs->ib_buffers[i].bo;
+            reused_cpu_ptr = cs->ib_buffers[i].cpu_ptr;
+            reused_max_dw = cs->ib_buffers[i].max_dw;
             cs->ib_buffers[i].owned = false;
             cs->ib_buffers[i].bo = NULL;
             break;
@@ -282,12 +322,15 @@ radv_ioaccel_cs_reset(struct ac_cmdbuf *_cs)
       cs->ws->base.buffer_destroy(&cs->ws->base, &cs->ib_buffer->base);
       cs->ib_buffer = NULL;
    }
-   if (!in_flight)
+   if (!in_flight && last_seq != 0)
       atomic_store_explicit(&cs->last_submit_seq, 0, memory_order_release);
 
    if (!cs->ib_buffer) {
       if (cs_alloc_new_ib(cs, 64u * 1024u) != VK_SUCCESS)
          cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   } else if (reused_cpu_ptr) {
+      cs->base.buf = (uint32_t *)reused_cpu_ptr;
+      cs->base.max_dw = reused_max_dw;
    } else {
       cs->base.buf = (uint32_t *)cs->ib_buffer->cpu_ptr;
       cs->base.max_dw = (uint32_t)(cs->ib_buffer->alloc_size / 4u) - 16u;
@@ -323,7 +366,8 @@ radv_ioaccel_cs_finalize(struct ac_cmdbuf *_cs)
       }
 
       cs_add_ib_entry(cs, cs->ib_buffer, true, chained, has_chain_slot,
-                      cs->ib_buffer->base.va, cs->base.cdw);
+                      cs->ib_buffer->base.va, cs->base.cdw,
+                      cs->base.buf, cs->base.max_dw);
       cs->ib_buffer = NULL;
    }
 
@@ -419,7 +463,8 @@ radv_ioaccel_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_
    for (unsigned i = 0; i < child->num_ib_buffers; i++) {
       cs_add_ib_entry(parent, child->ib_buffers[i].bo, false,
                       child->ib_buffers[i].chained_from_prev, false,
-                      child->ib_buffers[i].va, child->ib_buffers[i].cdw);
+                      child->ib_buffers[i].va, child->ib_buffers[i].cdw,
+                      child->ib_buffers[i].cpu_ptr, child->ib_buffers[i].max_dw);
    }
 }
 
@@ -1436,12 +1481,23 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
          struct radv_ioaccel_sync_state *st = radv_ioaccel_sync_get_state_ref(signals[i].sync);
          if (!st)
             continue;
-         radv_ioaccel_sync_state_ensure_event(st, ws);
+         /* Only GPU-waitable syncs (VkSemaphore binary/timeline) need a kernel IOAccelMTLEvent
+          * KCMD_SIGNAL_EVENT. CPU-only VkFence / vkQueueWaitIdle syncs omit VK_SYNC_FEATURE_GPU_WAIT
+          * and are signaled deterministically by the IOAccelCommandQueue completion block (blk_comp).
+          */
+         const bool needs_gpu_ev =
+            (signals[i].sync->type->features & VK_SYNC_FEATURE_GPU_WAIT) != 0;
+         if (needs_gpu_ev) {
+            radv_ioaccel_sync_state_ensure_event(st, ws);
+         } else if (!atomic_load_explicit(&st->ws, memory_order_acquire)) {
+            /* Attach ws so CPU waits on VkFence still detect ws->device_lost cleanly. */
+            atomic_store_explicit(&st->ws, ws, memory_order_release);
+         }
          pthread_mutex_lock(&st->mtx);
          uint64_t target_tag;
          if (st->is_timeline) {
             target_tag = signals[i].signal_value;
-            if (st->has_ev && target_tag > 0) {
+            if (needs_gpu_ev && st->has_ev && target_tag > 0) {
                st->ev_val++;
                uint32_t slot = st->tl_head;
                st->tl_vals[slot] = target_tag;
@@ -1460,7 +1516,7 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
             st->ev_pending = false;
             atomic_store_explicit(&st->fast_signaled, false, memory_order_release);
             atomic_store_explicit(&st->fast_pending, false, memory_order_release);
-            if (st->has_ev) {
+            if (needs_gpu_ev && st->has_ev) {
                st->ev_val++;
                sig_evs[sig_ev_count] = st->ev;
                sig_vals[sig_ev_count] = st->ev_val;

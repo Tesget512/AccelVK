@@ -4,7 +4,7 @@
 # Scope:
 # - Build winsys/ioaccel/* and wsi_macos/radv_wsi_macos.m with IOKit/IOSurface/QuartzCore only
 # - Wire IOAccelerator physical device enumeration, winsys creation, heap/device-lost queries,
-#   and atomic CLOCK_MONOTONIC/DEVICE calibrated timestamps (VK_KHR_calibrated_timestamps)
+#   CPU-only VkFence sync type registration, and atomic CLOCK_MONOTONIC/DEVICE calibrated timestamps
 # - Report honest macOS capabilities (has_sparse=false, mesh-without-task, no DRM/dma_buf)
 # - Add deterministic shader-cache UUID across relinks and ACCELVK_INFO_LOG drirc diagnostics
 # - Add opaque swapchain alpha=1.0 meta blit helper (radv_meta_blit_image_opaque)
@@ -516,7 +516,7 @@ index f5a9aad..3781b2e 100644
  
     if (RADV_DEBUG(instance, STARTUP))
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index 2128ce1..46c3dbc 100644
+index 2128ce1..ddb28b4 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -34,8 +34,11 @@
@@ -833,7 +833,7 @@ index 2128ce1..46c3dbc 100644
  
     struct radv_physical_device *pdev =
        vk_zalloc2(&instance->vk.alloc, NULL, sizeof(*pdev), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
-@@ -2706,8 +2801,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2706,14 +2801,23 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
  
     struct radeon_winsys_info winsys_info;
  
@@ -848,7 +848,31 @@ index 2128ce1..46c3dbc 100644
     if (result != VK_SUCCESS) {
        result = vk_errorf(instance, result, "failed to query GPU info");
        goto fail;
-@@ -2738,6 +2839,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    }
+ 
+    memcpy(&pdev->info, &winsys_info.base, sizeof(pdev->info));
++#ifdef __APPLE__
++   memcpy(&pdev->fence_sync_type, &winsys_info.fence_sync_type, sizeof(pdev->fence_sync_type));
++#endif
+    memcpy(&pdev->syncobj_sync_type, &winsys_info.syncobj_sync_type, sizeof(pdev->syncobj_sync_type));
+ 
+    for (uint32_t p = RADEON_CTX_PRIORITY_LOW; p <= RADEON_CTX_PRIORITY_REALTIME; p++) {
+@@ -2724,6 +2828,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    radv_init_dri_options(pdev);
+ 
+    int num_sync_types = 0;
++#ifdef __APPLE__
++   /* Register the CPU-only binary fence sync type first so vk_fence and vkQueueWaitIdle
++    * select it without allocating kernel IOAccelMTLEvent objects, while VkSemaphore
++    * (which requires VK_SYNC_FEATURE_GPU_WAIT) skips to syncobj_sync_type below.
++    */
++   if (pdev->fence_sync_type.features)
++      pdev->sync_types[num_sync_types++] = &pdev->fence_sync_type;
++#endif
+    if (pdev->syncobj_sync_type.features) {
+       if (!pdev->info.has_timeline_syncobj && pdev->syncobj_sync_type.features & VK_SYNC_FEATURE_TIMELINE) {
+          pdev->syncobj_sync_type.get_value = NULL;
+@@ -2738,6 +2850,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     pdev->sync_types[num_sync_types++] = NULL;
     pdev->vk.supported_sync_types = pdev->sync_types;
  
@@ -856,7 +880,7 @@ index 2128ce1..46c3dbc 100644
     if (instance->vk.enabled_extensions.KHR_display) {
        pdev->wsi_master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
        if (pdev->wsi_master_fd >= 0) {
-@@ -2756,6 +2858,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2756,6 +2869,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        if (fd != -1)
           pdev->wsi_syncobj_fd = os_dupfd_cloexec(fd);
     }
@@ -864,7 +888,7 @@ index 2128ce1..46c3dbc 100644
  
     /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
     if (!radv_is_gpu_supported(&pdev->info)) {
-@@ -2898,6 +3001,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2898,6 +3012,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     radv_physical_device_get_supported_extensions(pdev, &pdev->vk.supported_extensions);
     radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
  
@@ -872,7 +896,7 @@ index 2128ce1..46c3dbc 100644
     struct stat primary_stat = {0}, render_stat = {0};
  
     pdev->available_nodes = drm_device->available_nodes;
-@@ -2918,6 +3022,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2918,6 +3033,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        goto fail;
     }
     pdev->render_devid = render_stat.st_rdev;
@@ -880,7 +904,7 @@ index 2128ce1..46c3dbc 100644
  
     if (radv_device_get_cache_uuid(pdev, pdev->cache_uuid)) {
        result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "cannot generate UUID");
-@@ -2991,7 +3096,7 @@ fail_fd:
+@@ -2991,7 +3107,7 @@ fail_fd:
  VkResult
  create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
  {
@@ -889,7 +913,7 @@ index 2128ce1..46c3dbc 100644
     bool supported_device = false;
  
     if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
-@@ -3014,6 +3119,26 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+@@ -3014,6 +3130,26 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
  #endif
  }
  
@@ -916,7 +940,7 @@ index 2128ce1..46c3dbc 100644
  static VkQueueFlags
  radv_queue_family_protected_flag(const struct radv_physical_device *pdev, enum radv_queue_family qf)
  {
-@@ -3069,7 +3194,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
+@@ -3069,7 +3205,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
     if (radv_graphics_queue_enabled(pdev)) {
        if (*pCount >= 1) {
           VkQueueFlags gfx_flags =
@@ -926,7 +950,7 @@ index 2128ce1..46c3dbc 100644
           *pQueueFamilyProperties[idx] = (VkQueueFamilyProperties){
              .queueFlags = gfx_flags | radv_queue_family_protected_flag(pdev, RADV_QUEUE_GENERAL),
              .queueCount = 1,
-@@ -3081,7 +3207,9 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
+@@ -3081,7 +3218,9 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
     }
  
     if (radv_compute_queue_enabled(pdev)) {
@@ -937,7 +961,7 @@ index 2128ce1..46c3dbc 100644
        if (*pCount > idx) {
           *pQueueFamilyProperties[idx] = (VkQueueFamilyProperties){
              .queueFlags = compute_flags | radv_queue_family_protected_flag(pdev, RADV_QUEUE_COMPUTE),
-@@ -3108,7 +3236,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
+@@ -3108,7 +3247,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
     if (radv_transfer_queue_enabled(pdev)) {
        if (*pCount > idx) {
           *pQueueFamilyProperties[idx] = (VkQueueFamilyProperties){
@@ -947,7 +971,7 @@ index 2128ce1..46c3dbc 100644
                            radv_queue_family_protected_flag(pdev, RADV_QUEUE_TRANSFER),
              .queueCount = pdev->info.ip[AMD_IP_SDMA].num_queues,
              .timestampValidBits = 64,
-@@ -3252,6 +3381,12 @@ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_hea
+@@ -3252,6 +3392,12 @@ radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_hea
  {
     memset(heap_info, 0, sizeof(*heap_info));
  }
@@ -961,7 +985,7 @@ index 2128ce1..46c3dbc 100644
  static void
  radv_create_drm_device_locked(struct radv_physical_device *pdev)
 diff --git a/src/amd/vulkan/radv_physical_device.h b/src/amd/vulkan/radv_physical_device.h
-index fbf31ce..34274d6 100644
+index fbf31ce..8993ac2 100644
 --- a/src/amd/vulkan/radv_physical_device.h
 +++ b/src/amd/vulkan/radv_physical_device.h
 @@ -29,7 +29,7 @@
@@ -989,7 +1013,21 @@ index fbf31ce..34274d6 100644
  #endif
  
     enum radv_queue_family vk_queue_to_radv[RADV_MAX_QUEUE_FAMILIES];
-@@ -281,6 +283,9 @@ bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
+@@ -204,9 +206,12 @@ struct radv_physical_device {
+       uint32_t max_array_layers;
+    } image_props;
+ 
++#ifdef __APPLE__
++   struct vk_sync_type fence_sync_type;
++#endif
+    struct vk_sync_type syncobj_sync_type;
+    struct vk_sync_timeline_type emulated_timeline_sync_type;
+-   const struct vk_sync_type *sync_types[3];
++   const struct vk_sync_type *sync_types[4];
+ 
+    /* Type of DRM device. */
+    enum radv_drm_device_type drm_device_type;
+@@ -281,6 +286,9 @@ bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
  
  VkResult create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device,
                                      struct vk_physical_device **out);

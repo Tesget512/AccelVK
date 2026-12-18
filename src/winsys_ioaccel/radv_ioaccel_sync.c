@@ -30,6 +30,7 @@ sync_state_alloc(bool is_timeline, uint64_t initial_value)
    list_inithead(&st->waiter_list);
    st->waiter_count = 0;
    st->pending_waiter_count = 0;
+   atomic_init(&st->ws, NULL);
    atomic_init(&st->has_ev_ready, false);
    st->is_timeline = is_timeline;
    if (is_timeline) {
@@ -69,8 +70,9 @@ radv_ioaccel_sync_state_unref(struct radv_ioaccel_sync_state *st)
    if (!st)
       return;
    if (atomic_fetch_sub(&st->refcount, 1) == 1) {
-      if (st->has_ev && st->ws)
-         radv_ioaccel_mtlevent_release(st->ws, &st->ev, st->ev_val);
+      struct radv_ioaccel_winsys *ws = atomic_load_explicit(&st->ws, memory_order_acquire);
+      if (st->has_ev && ws)
+         radv_ioaccel_mtlevent_release(ws, &st->ev, st->ev_val);
       pthread_cond_destroy(&st->cond);
       pthread_mutex_destroy(&st->mtx);
       free(st);
@@ -209,7 +211,7 @@ radv_ioaccel_sync_state_ensure_event(struct radv_ioaccel_sync_state *st, struct 
    if (!st->has_ev) {
       st->ev = ev;
       st->ev_val = ev_val;
-      st->ws = ws;
+      atomic_store_explicit(&st->ws, ws, memory_order_release);
       st->has_ev = true;
       atomic_store_explicit(&st->has_ev_ready, true, memory_order_release);
    } else {
@@ -324,7 +326,8 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
    if (sync_is_ready_atomic(st, wait_value, wait_flags))
       return VK_SUCCESS;
    if (abs_timeout_ns == 0) {
-      if (st->ws && atomic_load_explicit(&st->ws->device_lost, memory_order_acquire))
+      struct radv_ioaccel_winsys *ws = atomic_load_explicit(&st->ws, memory_order_acquire);
+      if (ws && atomic_load_explicit(&ws->device_lost, memory_order_acquire))
          return VK_ERROR_DEVICE_LOST;
       return VK_TIMEOUT;
    }
@@ -335,7 +338,8 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
       return VK_SUCCESS;
    }
 
-   if (st->ws && atomic_load_explicit(&st->ws->device_lost, memory_order_acquire)) {
+   struct radv_ioaccel_winsys *ws_check = atomic_load_explicit(&st->ws, memory_order_acquire);
+   if (ws_check && atomic_load_explicit(&ws_check->device_lost, memory_order_acquire)) {
       pthread_mutex_unlock(&st->mtx);
       return VK_ERROR_DEVICE_LOST;
    }
@@ -357,7 +361,8 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
     * wait with monotonic relative timeout (immune to CLOCK_REALTIME wall-clock jumps).
     */
    while (!sync_is_ready_locked(st, wait_value, wait_flags)) {
-      if (st->ws && atomic_load_explicit(&st->ws->device_lost, memory_order_acquire)) {
+      struct radv_ioaccel_winsys *ws_cur = atomic_load_explicit(&st->ws, memory_order_acquire);
+      if (ws_cur && atomic_load_explicit(&ws_cur->device_lost, memory_order_acquire)) {
          res = VK_ERROR_DEVICE_LOST;
          break;
       }
@@ -399,6 +404,28 @@ radv_ioaccel_sync_wait(struct vk_device *device, struct vk_sync *base, uint64_t 
       radv_ioaccel_prof_record_sync_wait(radv_ioaccel_prof_now_ns() - fprof_t0);
    return res;
 }
+
+/* CPU-only binary sync type selected for VkFence and vkQueueWaitIdle.
+ * Omitting VK_SYNC_FEATURE_GPU_WAIT prevents VkFence signals from allocating or emitting
+ * kernel IOAccelMTLEvent KCMD_SIGNAL_EVENT commands on submit; completion is delivered
+ * deterministically via the IOAccelCommandQueue notify_2 completion block (blk_comp).
+ * VkSemaphore (binary and timeline) requires VK_SYNC_FEATURE_GPU_WAIT and therefore
+ * continues to select radv_ioaccel_sync_type below.
+ */
+const struct vk_sync_type radv_ioaccel_fence_sync_type = {
+   .size = sizeof(struct radv_ioaccel_sync),
+   .features = VK_SYNC_FEATURE_BINARY |
+               VK_SYNC_FEATURE_CPU_WAIT |
+               VK_SYNC_FEATURE_CPU_RESET |
+               VK_SYNC_FEATURE_CPU_SIGNAL |
+               VK_SYNC_FEATURE_WAIT_PENDING,
+   .init = radv_ioaccel_sync_init,
+   .finish = radv_ioaccel_sync_finish,
+   .signal = radv_ioaccel_sync_signal,
+   .reset = radv_ioaccel_sync_reset,
+   .move = radv_ioaccel_sync_move,
+   .wait = radv_ioaccel_sync_wait,
+};
 
 const struct vk_sync_type radv_ioaccel_sync_type = {
    .size = sizeof(struct radv_ioaccel_sync),

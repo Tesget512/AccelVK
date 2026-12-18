@@ -26,6 +26,7 @@
 /* Public winsys info structure expected by radv_physical_device.c */
 struct radeon_winsys_info {
    struct radeon_info base;
+   struct vk_sync_type fence_sync_type;
    struct vk_sync_type syncobj_sync_type;
    uint32_t global_priority_mask;
 };
@@ -430,10 +431,13 @@ struct radv_ioaccel_winsys {
    pthread_mutex_t retire_mtx;
    struct list_head inflight_payloads; /* strictly ascending by payload->submit_seq */
    struct list_head inflight_payloads_ip[AMD_NUM_IP_TYPES]; /* per-IP retirement tracking for cs_reset */
-   atomic_uint_fast64_t submit_seq;
-   atomic_uint_fast64_t completed_seq;
+   /* Isolate submit_seq (written by submit thread) from completed_seq* (written by GCD
+    * completion callbacks and read by RHIThread in cs_reset) to avoid cache-line false sharing.
+    */
+   _Alignas(64) atomic_uint_fast64_t submit_seq;
+   _Alignas(64) atomic_uint_fast64_t completed_seq;
    /* Per-IP retired watermark so one slow IP never blocks IB reuse on another IP. */
-   atomic_uint_fast64_t completed_seq_ip[AMD_NUM_IP_TYPES];
+   _Alignas(64) atomic_uint_fast64_t completed_seq_ip[AMD_NUM_IP_TYPES];
 
    /* Deferred-free BO queue: BOs destroyed while GPU submissions are in-flight wait until
     * retire_seq <= completed_seq before returning to slab / bo_cache / raw destruction.
@@ -508,7 +512,7 @@ struct radv_ioaccel_sync_state {
    uint32_t waiter_count;         /* guarded by mtx */
    uint32_t pending_waiter_count; /* guarded by mtx: count of waiters with VK_SYNC_WAIT_PENDING */
 
-   struct radv_ioaccel_winsys *ws;
+   _Atomic(struct radv_ioaccel_winsys *) ws;
    radv_ioaccel_mtlevent_t ev;
    bool has_ev;
    atomic_bool has_ev_ready;
@@ -556,6 +560,7 @@ void radv_ioaccel_mtlevent_release(struct radv_ioaccel_winsys *ws,
                                    const radv_ioaccel_mtlevent_t *ev,
                                    uint64_t last_val);
 
+extern const struct vk_sync_type radv_ioaccel_fence_sync_type;
 extern const struct vk_sync_type radv_ioaccel_sync_type;
 struct radv_ioaccel_sync_state *radv_ioaccel_sync_get_state_ref(struct vk_sync *sync);
 void radv_ioaccel_sync_state_unref(struct radv_ioaccel_sync_state *st);

@@ -1724,6 +1724,7 @@ x6000_query_hw_info(const radv_ioaccel_api_t *api, io_service_t svc, CFTypeRef d
    info->max_submitted_ibs[AMD_IP_COMPUTE] = 124;
    info->max_submitted_ibs[AMD_IP_SDMA] = 50;
 
+   ws_info->fence_sync_type = radv_ioaccel_fence_sync_type;
    ws_info->syncobj_sync_type = radv_ioaccel_sync_type;
    ws_info->global_priority_mask = BITFIELD_BIT(RADEON_CTX_PRIORITY_MEDIUM);
 
@@ -3611,6 +3612,7 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    ws->base.buffer_get_metadata = radv_ioaccel_buffer_get_metadata;
    ws->base.buffer_virtual_bind = radv_ioaccel_buffer_virtual_bind;
    ws->base.buffer_make_resident = radv_ioaccel_buffer_make_resident;
+   ws->base.all_bos_resident = true;
    ws->base.ctx_create = radv_ioaccel_ctx_create;
    ws->base.ctx_destroy = radv_ioaccel_ctx_destroy;
    ws->base.ctx_wait_idle = radv_ioaccel_ctx_wait_idle;

@@ -1632,7 +1632,13 @@ radv_CreateSwapchainKHR(VkDevice _device,
          VkImageMemoryBarrier pre_bars[2] = {
             {
                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-               .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+               /* Color swapchain images can be produced by color attachments, shader stores,
+                * or transfer ops; avoid ALL_COMMANDS_BIT / MEMORY_WRITE_BIT which also drag in
+                * unnecessary VS/DB/XFB flushes on every present.
+                */
+               .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_TRANSFER_WRITE_BIT,
                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
                .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1653,7 +1659,11 @@ radv_CreateSwapchainKHR(VkDevice _device,
                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
             },
          };
-         disp->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+         disp->CmdPipelineBarrier(cb,
+                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 2, pre_bars);
 
          if (sc->composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
@@ -1710,11 +1720,18 @@ radv_CreateSwapchainKHR(VkDevice _device,
                                VK_FILTER_NEAREST);
          }
 
+         /* Only retain VK_ACCESS_HOST_READ_BIT / VK_PIPELINE_STAGE_HOST_BIT when the optional
+          * CPU PNG frame dumper (ACCELVK_WSI_DUMP_DIR) is active. Normal presentation hands the
+          * IOSurface to WindowServer for GPU composition after slot->blit_fence completes;
+          * srcStageMask=TRANSFER_BIT + srcAccessMask=TRANSFER_WRITE_BIT already completes and
+          * flushes the blit writes without emitting redundant ALL_COMMANDS / HOST barriers.
+          */
+         const bool need_host_read = (sc->dump_dir != NULL);
          VkImageMemoryBarrier post_bars[2] = {
             {
                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-               .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+               .dstAccessMask = 0,
                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -1725,7 +1742,7 @@ radv_CreateSwapchainKHR(VkDevice _device,
             {
                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-               .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+               .dstAccessMask = need_host_read ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT) : 0,
                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -1735,7 +1752,9 @@ radv_CreateSwapchainKHR(VkDevice _device,
             },
          };
          disp->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                  need_host_read
+                                     ? (VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_HOST_BIT)
+                                     : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                   0, 0, NULL, 0, NULL, 2, post_bars);
 
          result = disp->EndCommandBuffer(cb);
