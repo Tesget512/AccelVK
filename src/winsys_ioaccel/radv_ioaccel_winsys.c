@@ -1985,7 +1985,7 @@ static const struct radv_ioaccel_slab_pool_cfg kSlabPoolCfg[RADV_IOACCEL_SLAB_NU
       .slab_size = RADV_IOACCEL_SLAB_SIZE_64BIT,
       .min_alloc = 4096ULL,
       .max_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC,
-      .max_cached = 2u,
+      .max_cached = 1u,
       .parent_domain = RADEON_DOMAIN_GTT,
       .parent_flags = RADEON_FLAG_CPU_ACCESS,
    },
@@ -2009,7 +2009,7 @@ static const struct radv_ioaccel_slab_pool_cfg kSlabPoolCfg[RADV_IOACCEL_SLAB_NU
       .slab_size = RADV_IOACCEL_SLAB_SIZE_32BIT,
       .min_alloc = 4096ULL,
       .max_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC,
-      .max_cached = 1u,
+      .max_cached = 0u,
       .parent_domain = RADEON_DOMAIN_GTT,
       .parent_flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT,
    },
@@ -2049,7 +2049,7 @@ static const struct radv_ioaccel_slab_pool_cfg kSlabPoolCfg[RADV_IOACCEL_SLAB_NU
       .slab_size = RADV_IOACCEL_SLAB_SIZE_64BIT_MED,
       .min_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC,
       .max_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC_MED,
-      .max_cached = 1u,
+      .max_cached = 0u,
       .parent_domain = RADEON_DOMAIN_GTT,
       .parent_flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC,
    },
@@ -2069,11 +2069,65 @@ static const struct radv_ioaccel_slab_pool_cfg kSlabPoolCfg[RADV_IOACCEL_SLAB_NU
       .parent_domain = RADEON_DOMAIN_VRAM,
       .parent_flags = RADEON_FLAG_NO_CPU_ACCESS,
    },
+   [RADV_IOACCEL_SLAB_GTT_32_WC_MED] = {
+      .slab_size = RADV_IOACCEL_SLAB_SIZE_32BIT_MED,
+      .min_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC,
+      .max_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC_MED,
+      .max_cached = 0u,
+      .parent_domain = RADEON_DOMAIN_GTT,
+      .parent_flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT | RADEON_FLAG_GTT_WC,
+   },
+   [RADV_IOACCEL_SLAB_VRAM_32_MED] = {
+      .slab_size = RADV_IOACCEL_SLAB_SIZE_32BIT_MED,
+      .min_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC,
+      .max_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC_MED,
+      .max_cached = 0u,
+      .parent_domain = RADEON_DOMAIN_VRAM,
+      .parent_flags = RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_32BIT,
+   },
+   [RADV_IOACCEL_SLAB_VRAM_VIS_32] = {
+      .slab_size = RADV_IOACCEL_SLAB_SIZE_VVIS_32,
+      .min_alloc = 4096ULL,
+      .max_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC_VVIS32,
+      .max_cached = 0u,
+      .parent_domain = RADEON_DOMAIN_VRAM,
+      .parent_flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT,
+   },
+   [RADV_IOACCEL_SLAB_VRAM_64_LARGE] = {
+      .slab_size = RADV_IOACCEL_SLAB_SIZE_64BIT_LARGE,
+      .min_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC_MED,
+      .max_alloc = RADV_IOACCEL_SLAB_MAX_ALLOC_VRAM_LG,
+      .max_cached = 0u,
+      .parent_domain = RADEON_DOMAIN_VRAM,
+      .parent_flags = RADEON_FLAG_NO_CPU_ACCESS,
+   },
 };
 
+static inline uint64_t
+slab_pool_parent_size(const struct radv_ioaccel_winsys *ws, uint8_t pool_id)
+{
+   if (pool_id == RADV_IOACCEL_SLAB_CS_IB && ws->large_gtt_slab_enabled)
+      return RADV_IOACCEL_SLAB_SIZE_CS_IB_LARGE;
+   if (pool_id == RADV_IOACCEL_SLAB_GTT_32 && ws->large_slab_enabled)
+      return RADV_IOACCEL_SLAB_SIZE_32BIT_MED;
+   if (pool_id == RADV_IOACCEL_SLAB_GTT_WC_MED && ws->large_gtt_slab_enabled)
+      return RADV_IOACCEL_SLAB_SIZE_64BIT_LARGE;
+   return kSlabPoolCfg[pool_id].slab_size;
+}
+
+static inline uint64_t
+slab_pool_max_alloc(const struct radv_ioaccel_winsys *ws, uint8_t pool_id)
+{
+   if (pool_id == RADV_IOACCEL_SLAB_CS_IB && ws->large_slab_enabled)
+      return RADV_IOACCEL_SLAB_MAX_ALLOC_CS_IB;
+   if (pool_id == RADV_IOACCEL_SLAB_GTT_WC_MED && ws->large_gtt_slab_enabled)
+      return RADV_IOACCEL_SLAB_MAX_ALLOC_GTT_LG;
+   return kSlabPoolCfg[pool_id].max_alloc;
+}
+
 static inline bool
-slab_select_pool(uint64_t sub_size, uint64_t sub_align, uint64_t address,
-                 bool is_vram, bool is_vram_vis, bool is_32bit, bool use_wc,
+slab_select_pool(const struct radv_ioaccel_winsys *ws, uint64_t sub_size, uint64_t sub_align,
+                 uint64_t address, bool is_vram, bool is_vram_vis, bool is_32bit, bool use_wc,
                  enum radeon_bo_flag flags, unsigned priority, uint8_t *out_pool_id)
 {
    if (address != 0 || (flags & (RADEON_FLAG_REPLAYABLE | RADEON_FLAG_IMPLICIT_SYNC)))
@@ -2087,6 +2141,10 @@ slab_select_pool(uint64_t sub_size, uint64_t sub_align, uint64_t address,
             *out_pool_id = RADV_IOACCEL_SLAB_VRAM_32;
             return true;
          }
+         if (ws->large_slab_enabled && sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC_MED) {
+            *out_pool_id = RADV_IOACCEL_SLAB_VRAM_32_MED;
+            return true;
+         }
          return false;
       }
       if (sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC) {
@@ -2097,11 +2155,22 @@ slab_select_pool(uint64_t sub_size, uint64_t sub_align, uint64_t address,
          *out_pool_id = RADV_IOACCEL_SLAB_VRAM_64_MED;
          return true;
       }
+      if (ws->large_vram_slab_enabled && sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC_VRAM_LG) {
+         *out_pool_id = RADV_IOACCEL_SLAB_VRAM_64_LARGE;
+         return true;
+      }
       return false;
    }
 
    if (is_vram_vis) {
-      if (!is_32bit && sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC_VVIS) {
+      if (is_32bit) {
+         if (ws->large_slab_enabled && sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC_VVIS32) {
+            *out_pool_id = RADV_IOACCEL_SLAB_VRAM_VIS_32;
+            return true;
+         }
+         return false;
+      }
+      if (sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC_VVIS) {
          *out_pool_id = RADV_IOACCEL_SLAB_VRAM_VIS;
          return true;
       }
@@ -2113,11 +2182,17 @@ slab_select_pool(uint64_t sub_size, uint64_t sub_align, uint64_t address,
          *out_pool_id = use_wc ? RADV_IOACCEL_SLAB_GTT_32_WC : RADV_IOACCEL_SLAB_GTT_32;
          return true;
       }
+      if (ws->large_slab_enabled && use_wc && sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC_MED) {
+         *out_pool_id = RADV_IOACCEL_SLAB_GTT_32_WC_MED;
+         return true;
+      }
       return false;
    }
 
    if (priority == RADV_BO_PRIORITY_CS) {
-      if (sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC) {
+      uint64_t cs_max = ws->large_slab_enabled ? RADV_IOACCEL_SLAB_MAX_ALLOC_CS_IB
+                                               : RADV_IOACCEL_SLAB_MAX_ALLOC;
+      if (sub_size <= cs_max) {
          *out_pool_id = RADV_IOACCEL_SLAB_CS_IB;
          return true;
       }
@@ -2128,8 +2203,15 @@ slab_select_pool(uint64_t sub_size, uint64_t sub_align, uint64_t address,
       *out_pool_id = use_wc ? RADV_IOACCEL_SLAB_GTT_WC : RADV_IOACCEL_SLAB_GTT_WB;
       return true;
    }
-   if (sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC_MED) {
-      *out_pool_id = use_wc ? RADV_IOACCEL_SLAB_GTT_WC_MED : RADV_IOACCEL_SLAB_GTT_WB_MED;
+   if (use_wc) {
+      uint64_t wc_max = ws->large_gtt_slab_enabled ? RADV_IOACCEL_SLAB_MAX_ALLOC_GTT_LG
+                                                   : RADV_IOACCEL_SLAB_MAX_ALLOC_MED;
+      if (sub_size <= wc_max) {
+         *out_pool_id = RADV_IOACCEL_SLAB_GTT_WC_MED;
+         return true;
+      }
+   } else if (sub_size <= RADV_IOACCEL_SLAB_MAX_ALLOC_MED) {
+      *out_pool_id = RADV_IOACCEL_SLAB_GTT_WB_MED;
       return true;
    }
    return false;
@@ -2476,10 +2558,10 @@ radv_ioaccel_slab_cache_purge(struct radv_ioaccel_winsys *ws)
    struct list_head to_free;
    list_inithead(&to_free);
 
-   pthread_mutex_lock(&ws->slab_mtx);
    for (unsigned p = 0; p < RADV_IOACCEL_SLAB_NUM_POOLS; p++) {
+      pthread_mutex_lock(&ws->slab_mtx[p]);
       if (ws->slab_empty_count[p] == 0)
-         continue;
+         goto unlock_pool;
       list_for_each_entry_safe(struct radv_ioaccel_slab, slab, &ws->slab_pools[p], link) {
          if (slab->active_allocs == 0) {
             list_del(&slab->link);
@@ -2490,8 +2572,9 @@ radv_ioaccel_slab_cache_purge(struct radv_ioaccel_winsys *ws)
             list_addtail(&slab->link, &to_free);
          }
       }
+unlock_pool:
+      pthread_mutex_unlock(&ws->slab_mtx[p]);
    }
-   pthread_mutex_unlock(&ws->slab_mtx);
 
    list_for_each_entry_safe(struct radv_ioaccel_slab, slab, &to_free, link) {
       list_del(&slab->link);
@@ -2523,19 +2606,19 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
    bool use_wc = !is_vram && (((flags & RADEON_FLAG_GTT_WC) != 0) || is_vram_vis);
 
    uint8_t pool_id = 0;
-   bool can_suballoc = slab_select_pool(sub_size, sub_align, address, is_vram, is_vram_vis,
+   bool can_suballoc = slab_select_pool(ws, sub_size, sub_align, address, is_vram, is_vram_vis,
                                         is_32bit, use_wc, flags, priority, &pool_id);
 
    if (can_suballoc) {
       const struct radv_ioaccel_slab_pool_cfg *cfg = &kSlabPoolCfg[pool_id];
       enum radeon_bo_domain parent_domain = cfg->parent_domain;
       enum radeon_bo_flag parent_flags = cfg->parent_flags;
-      uint64_t slab_size = cfg->slab_size;
+      uint64_t slab_size = slab_pool_parent_size(ws, pool_id);
 
       struct radv_ioaccel_slab *picked_slab = NULL;
       uint64_t sub_va = 0;
 
-      pthread_mutex_lock(&ws->slab_mtx);
+      pthread_mutex_lock(&ws->slab_mtx[pool_id]);
       uint32_t to_scan = ws->slab_pool_count[pool_id];
       for (uint32_t scanned = 0; scanned < to_scan && !list_is_empty(&ws->slab_pools[pool_id]); scanned++) {
          struct radv_ioaccel_slab *slab = list_first_entry(&ws->slab_pools[pool_id], struct radv_ioaccel_slab, link);
@@ -2563,7 +2646,7 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
          list_del(&slab->link);
          list_addtail(&slab->link, &ws->slab_pools[pool_id]);
       }
-      pthread_mutex_unlock(&ws->slab_mtx);
+      pthread_mutex_unlock(&ws->slab_mtx[pool_id]);
 
       if (!picked_slab) {
          struct radv_ioaccel_bo *parent_bo = NULL;
@@ -2580,10 +2663,10 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
                sub_va = util_vma_heap_alloc(&slab->sub_heap, sub_size, sub_align);
                if (sub_va != 0) {
                   slab->active_allocs = 1;
-                  pthread_mutex_lock(&ws->slab_mtx);
+                  pthread_mutex_lock(&ws->slab_mtx[pool_id]);
                   list_add(&slab->link, &ws->slab_pools[pool_id]);
                   ws->slab_pool_count[pool_id]++;
-                  pthread_mutex_unlock(&ws->slab_mtx);
+                  pthread_mutex_unlock(&ws->slab_mtx[pool_id]);
                   picked_slab = slab;
                } else {
                   util_vma_heap_finish(&slab->sub_heap);
@@ -2600,7 +2683,7 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
          struct radv_ioaccel_bo *sub = calloc(1, sizeof(*sub));
          if (!sub) {
             struct radv_ioaccel_slab *slab_to_free = NULL;
-            pthread_mutex_lock(&ws->slab_mtx);
+            pthread_mutex_lock(&ws->slab_mtx[pool_id]);
             util_vma_heap_free(&picked_slab->sub_heap, sub_va, sub_size);
             picked_slab->active_allocs--;
             if (picked_slab->active_allocs == 0) {
@@ -2617,7 +2700,7 @@ radv_ioaccel_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned al
                   slab_to_free = picked_slab;
                }
             }
-            pthread_mutex_unlock(&ws->slab_mtx);
+            pthread_mutex_unlock(&ws->slab_mtx[pool_id]);
             if (slab_to_free) {
                util_vma_heap_finish(&slab_to_free->sub_heap);
                radv_ioaccel_buffer_destroy_raw(ws, slab_to_free->parent_bo);
@@ -2886,7 +2969,7 @@ radv_ioaccel_buffer_destroy_immediate(struct radv_ioaccel_winsys *ws, struct rad
       uint8_t pool_id = slab->pool_id;
       const struct radv_ioaccel_slab_pool_cfg *cfg = &kSlabPoolCfg[pool_id];
 
-      pthread_mutex_lock(&ws->slab_mtx);
+      pthread_mutex_lock(&ws->slab_mtx[pool_id]);
       uint64_t prev_free = slab->sub_heap.free_size;
       util_vma_heap_free(&slab->sub_heap, bo->base.va, bo->slab_sub_size);
       if (slab->active_allocs > 0)
@@ -2907,13 +2990,13 @@ radv_ioaccel_buffer_destroy_immediate(struct radv_ioaccel_winsys *ws, struct rad
             slab_to_free = slab;
          }
       } else {
-         uint64_t promote_thresh = MAX2(65536ULL, cfg->max_alloc);
+         uint64_t promote_thresh = MAX2(65536ULL, slab_pool_max_alloc(ws, pool_id));
          if (prev_free < promote_thresh && slab->sub_heap.free_size >= cfg->min_alloc) {
             list_del(&slab->link);
             list_add(&slab->link, &ws->slab_pools[pool_id]);
          }
       }
-      pthread_mutex_unlock(&ws->slab_mtx);
+      pthread_mutex_unlock(&ws->slab_mtx[pool_id]);
 
       free(bo);
       if (slab_to_free) {
@@ -3503,7 +3586,8 @@ radv_ioaccel_winsys_destroy(struct radeon_winsys *_ws)
    pthread_cond_destroy(&ws->global_inflight_cond);
    pthread_mutex_destroy(&ws->global_inflight_mtx);
    pthread_mutex_destroy(&ws->bo_cache_mtx);
-   pthread_mutex_destroy(&ws->slab_mtx);
+   for (unsigned p = 0; p < RADV_IOACCEL_SLAB_NUM_POOLS; p++)
+      pthread_mutex_destroy(&ws->slab_mtx[p]);
    util_vma_heap_finish(&ws->va_heap_64bit);
    util_vma_heap_finish(&ws->va_heap_32bit);
    pthread_mutex_destroy(&ws->va_mtx);
@@ -3540,9 +3624,16 @@ radv_ioaccel_winsys_create_idx(uint32_t gpu_index, const struct radeon_info *inf
    ws->bo_snap_gen = 0;
    pthread_rwlock_init(&ws->bo_destroy_rwlock, NULL);
    atomic_init(&ws->active_submits, 0);
-   pthread_mutex_init(&ws->slab_mtx, NULL);
-   for (unsigned p = 0; p < RADV_IOACCEL_SLAB_NUM_POOLS; p++)
+   for (unsigned p = 0; p < RADV_IOACCEL_SLAB_NUM_POOLS; p++) {
+      pthread_mutex_init(&ws->slab_mtx[p], NULL);
       list_inithead(&ws->slab_pools[p]);
+   }
+   const char *no_large_slab = getenv("ACCELVK_NO_LARGE_SLAB");
+   ws->large_slab_enabled = !(no_large_slab && no_large_slab[0] == '1');
+   ws->large_vram_slab_enabled =
+      ws->large_slab_enabled && (ws->info.vram_size_kb >= 6u * 1024u * 1024u);
+   ws->large_gtt_slab_enabled =
+      ws->large_slab_enabled && (ws->info.gart_size_kb >= 4u * 1024u * 1024u);
    pthread_mutex_init(&ws->bo_cache_mtx, NULL);
    list_inithead(&ws->bo_cache_lru);
    for (unsigned c = 0; c < RADV_IOACCEL_BO_CACHE_NUM_CLASSES; c++) {

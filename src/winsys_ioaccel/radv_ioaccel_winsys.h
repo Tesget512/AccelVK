@@ -214,12 +214,20 @@ enum radv_ioaccel_vma_heap_id {
 
 #define RADV_IOACCEL_SLAB_SIZE_64BIT       (8u * 1024u * 1024u)   /* 8 MiB parent slab (64-bit small pools) */
 #define RADV_IOACCEL_SLAB_SIZE_32BIT       (4u * 1024u * 1024u)   /* 4 MiB parent slab (32-bit & VRAM_VIS pools) */
+#define RADV_IOACCEL_SLAB_SIZE_32BIT_MED   (16u * 1024u * 1024u)  /* 16 MiB parent slab (32-bit medium & GTT_32 pools) */
+#define RADV_IOACCEL_SLAB_SIZE_VVIS_32     (8u * 1024u * 1024u)   /* 8 MiB parent slab (32-bit VRAM_VIS pool) */
+#define RADV_IOACCEL_SLAB_SIZE_CS_IB_LARGE (32u * 1024u * 1024u)  /* 32 MiB parent slab (CS_IB pool) */
 #define RADV_IOACCEL_SLAB_SIZE_64BIT_MED   (32u * 1024u * 1024u)  /* 32 MiB parent slab (64-bit medium pools, 8x 4 MiB exact) */
+#define RADV_IOACCEL_SLAB_SIZE_64BIT_LARGE (64u * 1024u * 1024u)  /* 64 MiB parent slab (64-bit large-medium VRAM/GTT_WC pools) */
 #define RADV_IOACCEL_SLAB_SIZE_GTT_WB_MED  (16u * 1024u * 1024u)  /* 16 MiB parent slab (GTT WB medium pool) */
 #define RADV_IOACCEL_SLAB_SIZE             RADV_IOACCEL_SLAB_SIZE_32BIT
 #define RADV_IOACCEL_SLAB_MAX_ALLOC        (256u * 1024u)         /* small pools: suballocate BOs <= 256 KiB */
+#define RADV_IOACCEL_SLAB_MAX_ALLOC_CS_IB  (1024u * 1024u)        /* CS_IB pool: suballocate CS BOs <= 1 MiB */
 #define RADV_IOACCEL_SLAB_MAX_ALLOC_VVIS   (1024u * 1024u)        /* VRAM_VIS pool: suballocate BOs <= 1 MiB */
-#define RADV_IOACCEL_SLAB_MAX_ALLOC_MED    (4u * 1024u * 1024u)   /* 64-bit medium pools: (256 KiB, 4 MiB] */
+#define RADV_IOACCEL_SLAB_MAX_ALLOC_VVIS32 (2u * 1024u * 1024u)   /* 32-bit VRAM_VIS pool: suballocate BOs <= 2 MiB */
+#define RADV_IOACCEL_SLAB_MAX_ALLOC_MED    (4u * 1024u * 1024u)   /* medium pools: (256 KiB, 4 MiB] */
+#define RADV_IOACCEL_SLAB_MAX_ALLOC_GTT_LG (16u * 1024u * 1024u)  /* GTT_WC_MED large ceiling: <= 16 MiB */
+#define RADV_IOACCEL_SLAB_MAX_ALLOC_VRAM_LG (17u * 1024u * 1024u) /* VRAM_64_LARGE ceiling: <= 17 MiB (covers 16 MiB + meta) */
 #define RADV_IOACCEL_SLAB_MAX_ALIGN        (256u * 1024u)         /* up to 256 KiB alignment (matches RDNA2 max_alignment) */
 #define RADV_IOACCEL_SLAB_MAX_CACHED       2u                     /* upper bound for CS_IB empty slab caching */
 
@@ -245,10 +253,14 @@ enum radv_ioaccel_slab_pool_id {
    RADV_IOACCEL_SLAB_VRAM_64 = 5,       /* Private VRAM 64-bit <= 256 KiB */
    RADV_IOACCEL_SLAB_VRAM_32 = 6,       /* Private VRAM 32-bit <= 256 KiB */
    RADV_IOACCEL_SLAB_VRAM_VIS = 7,      /* Small BAR VRAM_VIS <= 1 MiB (SysMem WC + VRAM_VIS accounting) */
-   RADV_IOACCEL_SLAB_GTT_WC_MED = 8,    /* GTT WC 64-bit (256 KiB, 4 MiB] in 32 MiB slabs */
+   RADV_IOACCEL_SLAB_GTT_WC_MED = 8,    /* GTT WC 64-bit (256 KiB, 4..16 MiB] in 32..64 MiB slabs */
    RADV_IOACCEL_SLAB_GTT_WB_MED = 9,    /* GTT WB 64-bit (256 KiB, 4 MiB] in 16 MiB slabs */
    RADV_IOACCEL_SLAB_VRAM_64_MED = 10,  /* Private VRAM 64-bit (256 KiB, 4 MiB] in 32 MiB slabs (0 empty cache) */
-   RADV_IOACCEL_SLAB_NUM_POOLS = 11,
+   RADV_IOACCEL_SLAB_GTT_32_WC_MED = 11,/* GTT WC 32-bit (256 KiB, 4 MiB] in 16 MiB slabs (0 empty cache) */
+   RADV_IOACCEL_SLAB_VRAM_32_MED = 12,  /* Private VRAM 32-bit (256 KiB, 4 MiB] in 16 MiB slabs (0 empty cache) */
+   RADV_IOACCEL_SLAB_VRAM_VIS_32 = 13,  /* Small BAR 32-bit VRAM_VIS <= 2 MiB in 8 MiB slabs (0 empty cache) */
+   RADV_IOACCEL_SLAB_VRAM_64_LARGE = 14,/* Private VRAM 64-bit (4 MiB, 17 MiB] in 64 MiB slabs (0 empty cache) */
+   RADV_IOACCEL_SLAB_NUM_POOLS = 15,
 };
 
 struct radv_ioaccel_slab;
@@ -379,10 +391,13 @@ struct radv_ioaccel_winsys {
     * Only parent slabs live on ws->bo_list and in IOAccelResourceGroup, safely
     * compressing per-submit resource density with zero VMPT contract violation.
     */
-   pthread_mutex_t slab_mtx;
+   pthread_mutex_t slab_mtx[RADV_IOACCEL_SLAB_NUM_POOLS];
    struct list_head slab_pools[RADV_IOACCEL_SLAB_NUM_POOLS];
    uint32_t slab_empty_count[RADV_IOACCEL_SLAB_NUM_POOLS];
    uint32_t slab_pool_count[RADV_IOACCEL_SLAB_NUM_POOLS];
+   bool large_slab_enabled;
+   bool large_vram_slab_enabled;
+   bool large_gtt_slab_enabled;
 
    /* Fallback power-of-two reuse cache for non-slab GTT transient (256 KiB, 4 MiB] BOs */
    pthread_mutex_t bo_cache_mtx;

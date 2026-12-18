@@ -1584,6 +1584,28 @@ radv_ioaccel_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_
       num_ibs++;
    }
 
+   /* Safety guard: reject mixed-channel concurrent gang submissions (e.g. RADV_QUEUE_TRANSFER
+    * SDMA+ACE gang fallback) before touching IOAccelCommandQueue, since serial execution of
+    * two cross-waiting rings on one IOAccelCommandQueue would deadlock WAIT_REG_MEM.
+    */
+   for (unsigned i = 1; i < num_ibs; i++) {
+      if (ibs[i].channel_idx != ibs[0].channel_idx) {
+         fprintf(stderr,
+                 "radv-ioaccel: ERROR: unsupported mixed-channel gang submit (ip=%d ch0=%u ch[%u]=%u num_ibs=%u)\n",
+                 (int)ip, ibs[0].channel_idx, i, ibs[i].channel_idx, num_ibs);
+         for (uint32_t k = 0; k < cpu_sig_count; k++)
+            radv_ioaccel_sync_state_unref(cpu_sig_states[k]);
+         if (wait_evs != wait_evs_stack) free(wait_evs);
+         if (wait_vals != wait_vals_stack) free(wait_vals);
+         if (sig_evs != sig_evs_stack) free(sig_evs);
+         if (sig_vals != sig_vals_stack) free(sig_vals);
+         if (cpu_sig_states != cpu_sig_states_stack) free(cpu_sig_states);
+         if (cpu_sig_gens != cpu_sig_gens_stack) free(cpu_sig_gens);
+         if (ibs != ibs_stack) free(ibs);
+         return VK_ERROR_DEVICE_LOST;
+      }
+   }
+
    /* Submit same-channel IBs atomically in one cq_submit (up to 16 top-level IB1s;
     * with IB1 CHAIN=1 enabled, GFX/Compute frames collapse to <= 4 top-level IB1s).
     */
